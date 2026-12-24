@@ -20,7 +20,8 @@ import (
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 var (
@@ -568,9 +569,9 @@ func compareRedirectURIs(requested, allowed string) bool {
 	if isReqLoopback && isAllLoopback {
 		return reqURL.Scheme == allURL.Scheme &&
 			reqURL.Path == allURL.Path &&
-			(reqURL.Hostname() == allURL.Hostname() || 
-			 (reqURL.Hostname() == "localhost" && allURL.Hostname() == "127.0.0.1") ||
-			 (reqURL.Hostname() == "127.0.0.1" && allURL.Hostname() == "localhost"))
+			(reqURL.Hostname() == allURL.Hostname() ||
+				(reqURL.Hostname() == "localhost" && allURL.Hostname() == "127.0.0.1") ||
+				(reqURL.Hostname() == "127.0.0.1" && allURL.Hostname() == "localhost"))
 	}
 
 	return false
@@ -600,7 +601,7 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// 1.5. Check if user is authorized in Firestore
 	user, err := getUser(r.Context(), decodedToken.UID)
-	
+
 	// Pre-registration logic: If user not found, check if email is pre-registered
 	if err != nil {
 		// Attempt to find by email with an empty UID (unactivated pre-registration)
@@ -721,7 +722,10 @@ func getUser(ctx context.Context, uid string) (*User, error) {
 
 var (
 	jwtSigningKey = []byte(getJWTSigningKey())
-	jwtParser     = jwt.NewParser(jwt.WithValidMethods([]string{"HS256"}))
+	jwtParser     = jwt.NewParser(
+		jwt.WithValidMethods([]string{"HS256"}),
+		jwt.WithLeeway(30*time.Second),
+	)
 )
 
 func getJWTSigningKey() string {
@@ -1192,6 +1196,39 @@ func oauthMiddleware(next http.Handler) http.Handler {
 				"error_description": reason,
 			})
 			return
+		}
+
+		// Enforce RFC 8707 Resource Indicators when an audience claim is present.
+		// Existing tokens without an aud claim remain accepted for backward compatibility.
+		if audClaims, err := claims.GetAudience(); err == nil && len(audClaims) > 0 {
+			baseURL := requestBaseURL(r)
+			allowedResources := []string{
+				baseURL + "/mcp",
+				baseURL + "/sse",
+				baseURL + a2aBasePath,
+				baseURL,
+			}
+			matched := false
+			for _, res := range allowedResources {
+				if oauthex.MatchesResource(audClaims, res) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				log.Printf("[Auth] Rejected request %s %s for sub=%s: token audience %v does not match %q", r.Method, r.URL.Path, sub, audClaims, baseURL)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
+					`Bearer realm="Mithlond", error="invalid_token", error_description="Token audience does not match this resource", resource_metadata="%s/.well-known/oauth-protected-resource"`,
+					baseURL,
+				))
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":             "invalid_token",
+					"error_description": "Token audience does not match this resource",
+				})
+				return
+			}
 		}
 
 		// Signature and expiration are valid. Stash claims and baseURL so

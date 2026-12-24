@@ -7,16 +7,39 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
+	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
+
+const (
+	eldamoServerVersion      = "0.3.0"
+	eldamoWebsiteURL         = "https://candir.mithlond.com"
+	eldamoWordResourcePrefix = "eldamo://word/"
+	eldamoWordURITemplate    = "eldamo://word/{id}"
+	eldamoListCacheTTLMs     = 300_000   // 5 minutes for immutable catalog metadata
+	eldamoResourceCacheTTLMs = 3_600_000 // 1 hour for immutable embedded lexicon resources
+	eldamoStreamKeepAlive    = 25 * time.Second
+	eldamoIconDataURI        = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTBCOTgxIiBzdHJva2Utd2lkdGg9IjIiPjxwb2x5Z29uIHBvaW50cz0iMTIgMiAxNSAxMCAyMiAxMiAxNSAxNCAxMiAyMiA5IDE0IDIgMTIgOSAxMCIvPjwvc3ZnPg=="
+)
+
+var (
+	eldamoSchemaCache = mcp.NewSchemaCache()
+	ttsHTTPClient     = &http.Client{Timeout: 30 * time.Second}
+)
+
+func boolPtr(v bool) *bool { return &v }
 
 var lexiconIndex *index.Index
 
@@ -98,8 +121,17 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		"speed": speed,
 	}
 
-	body, _ := json.Marshal(payload)
-	resp, err := http.Post(ttsURL+"/api/g2p", "application/json", bytes.NewBuffer(body))
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshaling TTS payload: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ttsURL+"/api/g2p", bytes.NewBuffer(body))
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating TTS request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := ttsHTTPClient.Do(httpReq)
 	if err != nil {
 		log.Printf("[Tool Result] render_elvish_audio: failed to call TTS service: %v", err)
 		return nil, nil, fmt.Errorf("failed to call TTS service: %w", err)
@@ -132,7 +164,7 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 
 func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args EnquireLexiconArgs) (*mcp.CallToolResult, *EnquireLexiconResult, error) {
 	query := strings.TrimSpace(args.Query)
-	
+
 	var filters []string
 	if args.Language != "" {
 		filters = append(filters, fmt.Sprintf("language=%q", args.Language))
@@ -147,7 +179,7 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 	if len(filters) > 0 {
 		filterStr = strings.Join(filters, ", ")
 	}
-	
+
 	log.Printf("[Tool Call] enquire_lexicon: query=%q (filters: %s)", query, filterStr)
 	if query == "" {
 		return &mcp.CallToolResult{
@@ -341,7 +373,7 @@ func getRootAnchorsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 func sseLoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[HTTP Request] %s %s from %s (User-Agent: %s)", r.Method, r.URL.Path, r.RemoteAddr, r.UserAgent())
-		
+
 		// Ensure Cloud Run/GFE does not buffer Server-Sent Events (SSE)
 		w.Header().Set("X-Accel-Buffering", "no")
 
@@ -389,17 +421,27 @@ func logMCPMethod(next http.Handler) http.Handler {
 	})
 }
 
-
 type McpMultiplexerHandler struct {
 	sseHandler        http.Handler
 	streamableHandler http.Handler
 }
 
 func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server) *McpMultiplexerHandler {
+	logger := slog.Default()
 	return &McpMultiplexerHandler{
-		sseHandler: mcp.NewSSEHandler(getServer, nil),
+		sseHandler: logMCPMethod(mcp.NewSSEHandler(getServer, nil)),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-			Stateless: true,
+			Stateless:                    true,
+			Logger:                       logger,
+			PropagateRequestCancellation: true,
+			StreamKeepAlive:              eldamoStreamKeepAlive,
+			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
+				logger.Info("mcp streamable request",
+					"method", summary.Method,
+					"is_notification", summary.IsNotification,
+					"is_response", summary.IsResponse,
+				)
+			},
 		}),
 	}
 }
@@ -431,8 +473,9 @@ func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// Route based on Streamable HTTP vs SSE traits
-	if r.Header.Get("Mcp-Session-Id") != "" ||
+	// Route based on Streamable HTTP (SEP-2243 / 2026-07-28 & 2025-xx) vs legacy SSE traits
+	if r.Header.Get("MCP-Protocol-Version") != "" ||
+		r.Header.Get("Mcp-Session-Id") != "" ||
 		r.Method == "DELETE" ||
 		(r.Method == "POST" && !hasSessionID) {
 		log.Printf("[Multiplexer] Routing to StreamableHTTPHandler: %s %s", r.Method, r.URL.RequestURI())
@@ -533,61 +576,109 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 		resource = baseURL + suffix
 	}
 
-	// Both /sse (MCP) and /a2a (A2A) sit behind the same oauthMiddleware and are
-	// protected by the same authorization server (this host's RFC 8414 document),
-	// so a single PRM shape describes every resource — "one token, both protocols".
-	metadata := map[string]any{
-		"resource":                 resource,
-		"authorization_servers":    []string{baseURL},
-		"scopes_supported":         []string{"lexicon:read"},
-		"bearer_methods_supported": []string{"header"},
-	}
-
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(metadata); err != nil {
-		log.Printf("Error encoding protected resource metadata: %v", err)
-	}
+	// Both /mcp, /sse (MCP), and /a2a (A2A) sit behind the same oauthMiddleware
+	// and are protected by the same authorization server (this host's RFC 8414
+	// document), so a single PRM shape describes every resource — "one token,
+	// both protocols".
+	handler := sdkauth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
+		Resource:               resource,
+		AuthorizationServers:   []string{baseURL},
+		ScopesSupported:        []string{"lexicon:read"},
+		BearerMethodsSupported: []string{"header"},
+		ResourceName:           "Eldamo Elvish Lexicon",
+	})
+	handler.ServeHTTP(w, r)
 }
 
 // createMCPServer instantiates and configures the MCP server with all tools,
-// prompts, and resources.
+// prompts, resources, resource templates, completions, and SEP-2549 cache hints.
 func createMCPServer() *mcp.Server {
+	eldamoIcons := []mcp.Icon{
+		{
+			Source:   eldamoIconDataURI,
+			MIMEType: "image/svg+xml",
+			Sizes:    []string{"any"},
+		},
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "eldamo-mcp-server",
-		Version: "0.2.0",
+		Name:        "eldamo-mcp-server",
+		Title:       "Eldamo Elvish Lexicon",
+		Description: "Tolkien Elvish lexicon MCP server over Paul Strack's Eldamo compilation.",
+		Version:     eldamoServerVersion,
+		WebsiteURL:  eldamoWebsiteURL,
+		Icons:       eldamoIcons,
 	}, &mcp.ServerOptions{
-		KeepAlive: 30 * time.Second,
+		Instructions: "Search Tolkien's Elvish languages (Quenya, Sindarin, Primitive Elvish, Old Noldorin) " +
+			"using enquire_lexicon, get_word_details, get_derivations, and get_root_anchors, or read " +
+			"eldamo://word/{id} resources directly.",
+		Logger:                    slog.Default(),
+		KeepAlive:                 30 * time.Second,
+		KeepAliveFailureThreshold: 3,
+		SchemaCache:               eldamoSchemaCache,
+		// Explicitly disable the deprecated MCP logging capability (SEP-2577);
+		// tools, prompts, resources, and completions are inferred from registrations.
+		Capabilities:      &mcp.ServerCapabilities{},
+		SetCacheable:      setEldamoCacheablePolicy,
+		CompletionHandler: eldamoCompletionHandler,
 	})
 
-	// Register tools using type-safe AddTool helper
+	// Register tools using type-safe AddTool helper with explicit ToolAnnotations.
+	// In-memory lexicon tools are closed-world and idempotent; TTS calls an external service.
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "enquire_lexicon",
 		Title:       "Search Lexicon",
 		Description: "Search the Eldamo Tolkien lexicon. Combines prefix spelling search and full-text keyword search across words, glosses, and notes. Results are capped at 50.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Search Lexicon",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, enquireLexiconHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_word_details",
 		Title:       "Word Details",
 		Description: "Fetch complete details for a specific Eldamo entry by its unique page ID.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Word Details",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, getWordDetailsHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_derivations",
 		Title:       "Derivation Tree",
 		Description: "Retrieve derivation history (ancestors or descendants) of a word by its unique page ID.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Derivation Tree",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, getDerivationsHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_root_anchors",
 		Title:       "Root Anchors",
 		Description: "Retrieve proper names (characters, places, etc.) recursively derived from a specific root or base word ID.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Root Anchors",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
 	}, getRootAnchorsHandler)
 
 	if os.Getenv("ELVISH_TTS_URL") != "" {
@@ -595,7 +686,14 @@ func createMCPServer() *mcp.Server {
 			Name:        "render_elvish_audio",
 			Title:       "Pronounce Elvish",
 			Description: "Synthesizes pronunciation for Elvish words or phrases using Kokoro-based TTS.",
-			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			Icons:       eldamoIcons,
+			Annotations: &mcp.ToolAnnotations{
+				Title:           "Pronounce Elvish",
+				ReadOnlyHint:    true,
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  true,
+				OpenWorldHint:   boolPtr(true),
+			},
 		}, renderElvishAudioHandler)
 	}
 
@@ -744,7 +842,119 @@ func createMCPServer() *mcp.Server {
 		}, nil
 	})
 
+	server.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: eldamoWordURITemplate,
+		Name:        "EldamoWordEntry",
+		Title:       "Eldamo Word Entry",
+		Description: "Fetches a single Eldamo lexicon entry by page ID (e.g. eldamo://word/218765).",
+		MIMEType:    "application/json",
+		Icons:       eldamoIcons,
+	}, eldamoWordResourceHandler)
+
 	return server
+}
+
+// setEldamoCacheablePolicy sets SEP-2549 client caching hints. Because Eldamo's
+// lexicon is compiled into the binary (data/eldamo.jsonl.gz), word entries,
+// lexicon stats, and catalog lists are immutable for the lifetime of a deployment.
+func setEldamoCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cacheable) {
+	switch req.GetParams().(type) {
+	case *mcp.ReadResourceParams:
+		cacheable.TTLMs = eldamoResourceCacheTTLMs
+		cacheable.CacheScope = "public"
+	default:
+		cacheable.TTLMs = eldamoListCacheTTLMs
+		cacheable.CacheScope = "public"
+	}
+}
+
+func eldamoWordResourceHandler(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	id := strings.TrimSpace(strings.TrimPrefix(req.Params.URI, eldamoWordResourcePrefix))
+	if id == "" || lexiconIndex == nil {
+		return nil, mcp.ResourceNotFoundError(req.Params.URI)
+	}
+	word, found := lexiconIndex.GetWord(id)
+	if !found {
+		return nil, mcp.ResourceNotFoundError(req.Params.URI)
+	}
+	data, err := json.MarshalIndent(word, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshaling word resource %q: %w", id, err)
+	}
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{
+			{
+				URI:      req.Params.URI,
+				MIMEType: "application/json",
+				Text:     string(data),
+			},
+		},
+	}, nil
+}
+
+func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+	empty := &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{}}}
+	if req.Params == nil || req.Params.Ref == nil {
+		return empty, nil
+	}
+
+	prefix := strings.ToLower(strings.TrimSpace(req.Params.Argument.Value))
+	filterPrefix := func(candidates []string) *mcp.CompleteResult {
+		var matches []string
+		for _, c := range candidates {
+			if prefix == "" || strings.HasPrefix(strings.ToLower(c), prefix) {
+				matches = append(matches, c)
+			}
+		}
+		if matches == nil {
+			matches = []string{}
+		}
+		return &mcp.CompleteResult{
+			Completion: mcp.CompletionResultDetails{Values: matches, Total: len(matches)},
+		}
+	}
+
+	if req.Params.Ref.Type == "ref/prompt" {
+		switch req.Params.Argument.Name {
+		case "language":
+			if req.Params.Ref.Name == "tolkien-translation" {
+				return filterPrefix([]string{"q", "s", "quenya", "sindarin"}), nil
+			}
+			return filterPrefix([]string{"quenya", "sindarin"}), nil
+		case "gender":
+			if req.Params.Ref.Name == "tolkien-name-generator" {
+				return filterPrefix([]string{"masculine", "feminine", "place", "celestial"}), nil
+			}
+		}
+		return empty, nil
+	}
+
+	if req.Params.Ref.Type == "ref/resource" && req.Params.Ref.URI == eldamoWordURITemplate && req.Params.Argument.Name == "id" && lexiconIndex != nil {
+		if prefix == "" {
+			return empty, nil
+		}
+		words := lexiconIndex.SearchPrefix(prefix, "", "", "")
+		const maxCompletions = 20
+		var ids []string
+		for _, w := range words {
+			ids = append(ids, w.ID)
+			if len(ids) >= maxCompletions {
+				break
+			}
+		}
+		if ids == nil {
+			ids = []string{}
+		}
+		return &mcp.CompleteResult{
+			Completion: mcp.CompletionResultDetails{
+				Values:  ids,
+				Total:   len(words),
+				HasMore: len(words) > len(ids),
+			},
+		}, nil
+	}
+
+	return empty, nil
 }
 
 func main() {
@@ -787,8 +997,9 @@ func main() {
 	}
 
 	// oauthMiddleware must run first to stash claims, then gate reads them.
-	// Order: oauthMiddleware → sseLoggingMiddleware → logMCPMethod → gate(scope) → mcpHandler
-	secureHandler := oauthMiddleware(sseLoggingMiddleware(logMCPMethod(gate("lexicon:read", handler))))
+	// Streamable HTTP logs via OnRequestSummary; legacy SSE wraps logMCPMethod inside NewMcpMultiplexerHandler.
+	// Order: oauthMiddleware → sseLoggingMiddleware → gate(scope) → mcpHandler
+	secureHandler := oauthMiddleware(sseLoggingMiddleware(gate("lexicon:read", handler)))
 
 	// Support simple Liveness probe
 	mux := http.NewServeMux()
@@ -817,17 +1028,10 @@ func main() {
 	// can self-register. Proxied by mithlond-web's /api/oauth/** Hosting rewrite.
 	mux.HandleFunc("/api/oauth/register", handleClientRegistration)
 
-	// Mount the MCP handler — the scope gate is baked into secureHandler already.
+	// Mount the MCP handler at /mcp (canonical Streamable HTTP), /sse (legacy alias),
+	// and /{$} (exact base-path probe for clients such as Gemini Spark).
+	mux.Handle("/mcp", secureHandler)
 	mux.Handle("/sse", secureHandler)
-
-	// Also expose the MCP transport at the exact base path. Some clients treat
-	// the server URL as a single Streamable HTTP endpoint and probe the root
-	// directly (Gemini Spark issues POST / and HEAD /), which otherwise 404s.
-	// The "/{$}" pattern matches ONLY "/" (Go 1.22+), so unknown paths still
-	// 404 as before. Same secureHandler chain (oauthMiddleware → sseLogging →
-	// gate) — base-URL probes now get a proper 401 challenge with the RFC 9728
-	// resource_metadata pointer instead of a bare 404, and authenticated clients
-	// can drive the full transport from the root.
 	mux.Handle("/{$}", secureHandler)
 
 	// --- A2A (Agent2Agent) exposure ---
@@ -844,8 +1048,32 @@ func main() {
 		port = "8080"
 	}
 
-	log.Printf("Eldamo MCP Server listening on port %s", port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
-		log.Fatalf("Server shutdown failed: %v", err)
+	// WriteTimeout MUST remain 0: this dual-protocol server holds long-lived
+	// legacy SSE streams, MCP subscriptions/listen streams, and streaming A2A
+	// LLM tasks open past 60s. Per-request cancellation and StreamKeepAlive
+	// bound request lifetimes instead.
+	httpServer := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		log.Printf("Eldamo MCP & A2A Server v%s listening on port %s (/mcp, /sse, /a2a)", eldamoServerVersion, port)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Server failed: %v", err)
+		}
+	}()
+
+	<-stop
+	log.Println("Shutting down Eldamo server gracefully...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Fatalf("Server forced to shutdown: %v", err)
 	}
 }

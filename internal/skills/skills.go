@@ -151,5 +151,3 @@ func ConceptsFromText(text string) []string {
 	}
 	return out
 }
-
-

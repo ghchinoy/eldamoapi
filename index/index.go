@@ -87,11 +87,11 @@ func (n *TrieNode) SearchPrefix(prefix string) []string {
 
 // Index holds the fully-parsed lexicon and the in-memory indexes
 type Index struct {
-	Words        map[string]*FlatWord   // Fast lookup by word ID
-	Trie         *TrieNode              // Prefix lookup for spellings
-	InvertedMap  map[string][]string    // Keyword -> List of Word IDs
-	DerivsSource map[string][]string    // Ancestor mapping: WordID -> List of source root IDs
-	DerivsTarget map[string][]string    // Descendant mapping: WordID -> List of derived word IDs
+	Words        map[string]*FlatWord // Fast lookup by word ID
+	Trie         *TrieNode            // Prefix lookup for spellings
+	InvertedMap  map[string][]string  // Keyword -> List of Word IDs
+	DerivsSource map[string][]string  // Ancestor mapping: WordID -> List of source root IDs
+	DerivsTarget map[string][]string  // Descendant mapping: WordID -> List of derived word IDs
 }
 
 var (

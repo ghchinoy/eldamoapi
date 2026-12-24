@@ -14,9 +14,10 @@ import (
 
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
 func TestIntegrationServer(t *testing.T) {
 	rawBytes, err := data.GetJSONL()
 	if err != nil {
@@ -375,7 +376,7 @@ func TestOAuthDiscovery(t *testing.T) {
 	// Verify JSON structure and dynamic Host inclusion
 	var resp map[string]any
 	var err error
-	
+
 	// Check decoding
 	importDecoder := json.NewDecoder(w.Body)
 	if err = importDecoder.Decode(&resp); err != nil {
@@ -778,4 +779,106 @@ func TestStreamableHTTPStateless_StaleSessionID(t *testing.T) {
 	}
 }
 
+func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
+	rawBytes, err := data.GetJSONL()
+	if err != nil {
+		t.Fatalf("data.GetJSONL() failed: %v", err)
+	}
+	lexiconIndex, err = index.NewIndex(rawBytes)
+	if err != nil {
+		t.Fatalf("index.NewIndex() failed: %v", err)
+	}
 
+	server := createMCPServer()
+	handler := NewMcpMultiplexerHandler(func(*http.Request) *mcp.Server { return server })
+
+	testMux := http.NewServeMux()
+	testMux.Handle("/mcp", handler)
+	ts := httptest.NewServer(testMux)
+	defer ts.Close()
+
+	ctx := t.Context()
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "eldamo-streamable-test", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) failed: %v", transport.Endpoint, err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// 1. Tools have complete annotations and icons
+	toolsRes, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("cs.ListTools(nil) failed: %v", err)
+	}
+	if len(toolsRes.Tools) < 4 {
+		t.Fatalf("cs.ListTools(nil) count = %d, want >= 4", len(toolsRes.Tools))
+	}
+	for _, tool := range toolsRes.Tools {
+		if tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || tool.Annotations.OpenWorldHint == nil {
+			t.Errorf("tool %q missing complete ToolAnnotations: %+v", tool.Name, tool.Annotations)
+		}
+		if len(tool.Icons) == 0 {
+			t.Errorf("tool %q missing Icons", tool.Name)
+		}
+	}
+
+	// 2. Resource template eldamo://word/{id} reads a real embedded entry
+	tpls, err := cs.ListResourceTemplates(ctx, nil)
+	if err != nil {
+		t.Fatalf("cs.ListResourceTemplates(nil) failed: %v", err)
+	}
+	if len(tpls.ResourceTemplates) != 1 || tpls.ResourceTemplates[0].URITemplate != eldamoWordURITemplate {
+		t.Fatalf("cs.ListResourceTemplates(nil) = %+v, want %q", tpls.ResourceTemplates, eldamoWordURITemplate)
+	}
+
+	matches := lexiconIndex.SearchPrefix("elen", "q", "", "")
+	if len(matches) == 0 {
+		t.Fatal("SearchPrefix(elen, q) returned no words for resource template test")
+	}
+	wordURI := eldamoWordResourcePrefix + matches[0].ID
+	wordRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: wordURI})
+	if err != nil {
+		t.Fatalf("cs.ReadResource(%q) failed: %v", wordURI, err)
+	}
+	if len(wordRes.Contents) == 0 || !strings.Contains(wordRes.Contents[0].Text, matches[0].ID) {
+		t.Errorf("cs.ReadResource(%q) = %+v, want entry containing %q", wordURI, wordRes.Contents, matches[0].ID)
+	}
+
+	// 3. Argument completions for prompt language and resource word prefix
+	langComp, err := cs.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "tolkien-translation"},
+		Argument: mcp.CompleteParamsArgument{Name: "language", Value: "qu"},
+	})
+	if err != nil {
+		t.Fatalf("cs.Complete(tolkien-translation, qu) failed: %v", err)
+	}
+	if len(langComp.Completion.Values) != 1 || langComp.Completion.Values[0] != "quenya" {
+		t.Errorf("cs.Complete(tolkien-translation, qu) = %v, want [quenya]", langComp.Completion.Values)
+	}
+
+	wordComp, err := cs.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: eldamoWordURITemplate},
+		Argument: mcp.CompleteParamsArgument{Name: "id", Value: "elen"},
+	})
+	if err != nil {
+		t.Fatalf("cs.Complete(eldamo://word/{id}, elen) failed: %v", err)
+	}
+	if len(wordComp.Completion.Values) == 0 {
+		t.Errorf("cs.Complete(eldamo://word/{id}, elen) returned 0 matches, want > 0")
+	}
+
+	// 4. SEP-2549 caching policy on immutable embedded lexicon
+	var listCache, resCache mcp.Cacheable
+	setEldamoCacheablePolicy(ctx, &mcp.ListToolsRequest{Params: &mcp.ListToolsParams{}}, &listCache)
+	setEldamoCacheablePolicy(ctx, &mcp.ReadResourceRequest{Params: &mcp.ReadResourceParams{URI: wordURI}}, &resCache)
+	if listCache.TTLMs != eldamoListCacheTTLMs || listCache.CacheScope != "public" {
+		t.Errorf("setEldamoCacheablePolicy(ListTools) = %+v, want ttl=%d scope=public", listCache, eldamoListCacheTTLMs)
+	}
+	if resCache.TTLMs != eldamoResourceCacheTTLMs || resCache.CacheScope != "public" {
+		t.Errorf("setEldamoCacheablePolicy(ReadResource) = %+v, want ttl=%d scope=public", resCache, eldamoResourceCacheTTLMs)
+	}
+}

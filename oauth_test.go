@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // makeTestToken signs a token with the specified method, key, and claims.
@@ -211,6 +211,40 @@ func TestOAuthMiddleware_SecurityAndAlgorithmPinning(t *testing.T) {
 			t.Fatalf("expected 200 OK for token in query parameter, got %d: %s", w.Code, w.Body.String())
 		}
 	})
+
+	t.Run("matching RFC 8707 audience succeeds and mismatched audience is rejected", func(t *testing.T) {
+		goodAudToken := makeTestToken(jwt.SigningMethodHS256, jwtSigningKey, jwt.MapClaims{
+			"sub":    "aud-user",
+			"type":   "access",
+			"aud":    "https://candir.mithlond.com/mcp",
+			"scopes": []string{"lexicon:read"},
+			"exp":    time.Now().Add(10 * time.Minute).Unix(),
+		})
+		reqGood := httptest.NewRequest("POST", "/mcp", nil)
+		reqGood.Host = "candir.mithlond.com"
+		wGood := httptest.NewRecorder()
+		reqGood.Header.Set("Authorization", "Bearer "+goodAudToken)
+		secured.ServeHTTP(wGood, reqGood)
+		if wGood.Code != http.StatusOK {
+			t.Fatalf("oauthMiddleware(matching aud) status = %d, want 200: %s", wGood.Code, wGood.Body.String())
+		}
+
+		badAudToken := makeTestToken(jwt.SigningMethodHS256, jwtSigningKey, jwt.MapClaims{
+			"sub":    "aud-user",
+			"type":   "access",
+			"aud":    "https://other-server.example/mcp",
+			"scopes": []string{"lexicon:read"},
+			"exp":    time.Now().Add(10 * time.Minute).Unix(),
+		})
+		reqBad := httptest.NewRequest("POST", "/mcp", nil)
+		reqBad.Host = "candir.mithlond.com"
+		reqBad.Header.Set("Authorization", "Bearer "+badAudToken)
+		wBad := httptest.NewRecorder()
+		secured.ServeHTTP(wBad, reqBad)
+		if wBad.Code != http.StatusUnauthorized {
+			t.Fatalf("oauthMiddleware(mismatched aud) status = %d, want 401: %s", wBad.Code, wBad.Body.String())
+		}
+	})
 }
 
 func TestOAuthMiddleware_TokenVersionRevocation(t *testing.T) {
@@ -257,8 +291,8 @@ func TestOAuthMiddleware_TokenVersionRevocation(t *testing.T) {
 		userCacheMu.Unlock()
 
 		legacyToken := makeTestToken(jwt.SigningMethodHS256, jwtSigningKey, jwt.MapClaims{
-			"sub":    "legacy-user",
-			"type":   "access",
+			"sub":  "legacy-user",
+			"type": "access",
 			// No 'tv' claim
 			"scopes": []string{"lexicon:read"},
 			"exp":    time.Now().Add(10 * time.Minute).Unix(),
