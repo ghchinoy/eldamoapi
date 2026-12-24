@@ -2,10 +2,12 @@ package skills
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -227,6 +229,7 @@ func Capitalize(s string) string {
 // Streams Working events for each concept lookup, yields an Artifact + Completed.
 func RunNameGenerate(_ context.Context, execCtx *a2asrv.ExecutorContext, deps *Deps) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
+		start := time.Now()
 		req := ParseNameRequest(execCtx.Message)
 		log.Printf("[Skill:name-generate] user=%q lang=%s gender=%s concepts=%v",
 			execCtx.User.Name, req.lang, req.gender, req.concepts)
@@ -274,6 +277,7 @@ func RunNameGenerate(_ context.Context, execCtx *a2asrv.ExecutorContext, deps *D
 		}
 
 		if len(roots) == 0 {
+			LogUsage("name-generate", execCtx.User.Name, &Usage{Backend: "deterministic"}, time.Since(start), errors.New("no matching roots found"))
 			failMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx,
 				a2a.NewTextPart(fmt.Sprintf("Could not find any %s roots. Try different keywords.", req.langName)))
 			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, failMsg), nil)
@@ -321,6 +325,7 @@ func RunNameGenerate(_ context.Context, execCtx *a2asrv.ExecutorContext, deps *D
 		if !yield(a2a.NewArtifactEvent(execCtx, a2a.NewTextPart(result)), nil) {
 			return
 		}
+		LogUsage("name-generate", execCtx.User.Name, &Usage{Backend: "deterministic"}, time.Since(start), nil)
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 	}
 }

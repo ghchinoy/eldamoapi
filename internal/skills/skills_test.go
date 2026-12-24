@@ -9,7 +9,7 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"log"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -549,23 +549,22 @@ func TestRunNeologism(t *testing.T) {
 
 // ── TestRunTranslate/RunNeologism usage logging (Phase 2) ───────────────────────
 
-// captureLog temporarily redirects the standard logger to a buffer for the
-// duration of fn, restoring the original writer afterward, and returns the
-// captured output.
+// captureLog temporarily redirects slog.Default() to a JSON buffer for the
+// duration of fn, restoring the original logger afterward, and returns the
+// captured structured JSON lines.
 func captureLog(t *testing.T, fn func()) string {
 	t.Helper()
 	var buf bytes.Buffer
-	orig := log.Writer()
-	log.SetOutput(&buf)
-	defer log.SetOutput(orig)
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(orig)
 	fn()
 	return buf.String()
 }
 
-// TestRunTranslate_LogsUsage verifies RunTranslate emits a [Usage] log line
-// carrying the backend/model/token counts reported by the LLM backend's
-// terminal usage chunk — this is what docs/model-evaluation.md's results
-// table will eventually be populated from.
+// TestRunTranslate_LogsUsage verifies RunTranslate emits a structured
+// a2a_skill_completed log line carrying the backend/model/token counts
+// reported by the LLM backend's terminal usage chunk.
 func TestRunTranslate_LogsUsage(t *testing.T) {
 	fake := &fakeLLMClient{chunks: []GenChunk{
 		{Text: "Elen síla."},
@@ -582,9 +581,9 @@ func TestRunTranslate_LogsUsage(t *testing.T) {
 	})
 
 	for _, want := range []string{
-		"[Usage] skill=translate", `user="test-user"`, "status=ok",
-		"backend=llama.cpp", "model=test-model",
-		"prompt_tokens=42", "completion_tokens=7", "total_tokens=49",
+		`"event":"a2a_skill_completed"`, `"skill":"translate"`, `"sub":"test-user"`,
+		`"status":"ok"`, `"ok":true`, `"backend":"llama.cpp"`, `"model":"test-model"`,
+		`"prompt_tokens":42`, `"completion_tokens":7`, `"total_tokens":49`,
 	} {
 		if !strings.Contains(logged, want) {
 			t.Errorf("log output missing %q; full log:\n%s", want, logged)
@@ -592,9 +591,9 @@ func TestRunTranslate_LogsUsage(t *testing.T) {
 	}
 }
 
-// TestRunNeologism_LogsUsageOnError verifies RunNeologism logs a [Usage]
-// line with status=error when the backend fails mid-stream, even though no
-// usage was ever reported.
+// TestRunNeologism_LogsUsageOnError verifies RunNeologism emits a structured
+// a2a_skill_completed log line with status="error" when the backend fails
+// mid-stream, even though no usage was ever reported.
 func TestRunNeologism_LogsUsageOnError(t *testing.T) {
 	fake := &fakeLLMClient{err: errors.New("backend unavailable")}
 	deps := &Deps{Index: emptyIndex{}, LLM: fake, ModelName: "test-model", NeologismMD: "sys"}
@@ -608,8 +607,8 @@ func TestRunNeologism_LogsUsageOnError(t *testing.T) {
 	})
 
 	for _, want := range []string{
-		"[Usage] skill=neologism", `user="test-user"`, "status=error",
-		"backend=?", "model=?", "err=backend unavailable",
+		`"event":"a2a_skill_completed"`, `"skill":"neologism"`, `"sub":"test-user"`,
+		`"status":"error"`, `"ok":false`, `"backend":"unknown"`, `"error":"backend unavailable"`,
 	} {
 		if !strings.Contains(logged, want) {
 			t.Errorf("log output missing %q; full log:\n%s", want, logged)

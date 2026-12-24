@@ -16,9 +16,11 @@ Usage: ./scripts/observability.sh [options]
   --dry-run                 Print the plan and generated configs without mutating GCP
   -h, --help                Show this help
 
-Creates/updates 4 low-cardinality log-based counter metrics:
+Creates/updates 6 low-cardinality log-based counter metrics:
   - <prefix>_mcp_tool_calls    (labels: tool, transport, ok)
   - <prefix>_mcp_methods       (labels: method, transport, protocol_version)
+  - <prefix>_mcp_skill_reads   (labels: resource, ok)
+  - <prefix>_a2a_skills        (labels: skill, backend, ok)
   - <prefix>_oauth_flows       (labels: status, method)
   - <prefix>_security_events   (labels: event, reason, bucket)
 
@@ -94,6 +96,8 @@ fi
 
 M_TOOLS="${METRIC_PREFIX}_mcp_tool_calls"
 M_METHODS="${METRIC_PREFIX}_mcp_methods"
+M_SKILL_READS="${METRIC_PREFIX}_mcp_skill_reads"
+M_A2A_SKILLS="${METRIC_PREFIX}_a2a_skills"
 M_OAUTH="${METRIC_PREFIX}_oauth_flows"
 M_SECURITY="${METRIC_PREFIX}_security_events"
 DASHBOARD_TITLE="Eldamo MCP & A2A (${SERVICE})"
@@ -167,6 +171,68 @@ cat > "${TMPDIR_OBS}/${M_METHODS}.json" <<EOF
     "method": "EXTRACT(jsonPayload.method)",
     "transport": "EXTRACT(jsonPayload.transport)",
     "protocol_version": "EXTRACT(jsonPayload.protocol_version)"
+  }
+}
+EOF
+
+cat > "${TMPDIR_OBS}/${M_SKILL_READS}.json" <<EOF
+{
+  "name": "${M_SKILL_READS}",
+  "description": "MCP resources/read requests for compile-time embedded skill:// URIs (low-cardinality labels: resource, ok).",
+  "filter": "${BASE_FILTER} AND jsonPayload.event=\"mcp_request_completed\" AND jsonPayload.method=\"resources/read\" AND jsonPayload.resource:\"skill://\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "labels": [
+      {
+        "key": "resource",
+        "valueType": "STRING",
+        "description": "Embedded skill:// resource URI"
+      },
+      {
+        "key": "ok",
+        "valueType": "STRING",
+        "description": "Execution success (true or false)"
+      }
+    ]
+  },
+  "labelExtractors": {
+    "resource": "EXTRACT(jsonPayload.resource)",
+    "ok": "EXTRACT(jsonPayload.ok)"
+  }
+}
+EOF
+
+cat > "${TMPDIR_OBS}/${M_A2A_SKILLS}.json" <<EOF
+{
+  "name": "${M_A2A_SKILLS}",
+  "description": "Completed A2A skill executions emitted by internal/skills.LogUsage (low-cardinality labels: skill, backend, ok).",
+  "filter": "${BASE_FILTER} AND jsonPayload.event=\"a2a_skill_completed\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "labels": [
+      {
+        "key": "skill",
+        "valueType": "STRING",
+        "description": "A2A skill ID (name-generate, translate, neologism)"
+      },
+      {
+        "key": "backend",
+        "valueType": "STRING",
+        "description": "Execution backend (deterministic, vertex-gemini, llama.cpp, mlx)"
+      },
+      {
+        "key": "ok",
+        "valueType": "STRING",
+        "description": "Execution success (true or false)"
+      }
+    ]
+  },
+  "labelExtractors": {
+    "skill": "EXTRACT(jsonPayload.skill)",
+    "backend": "EXTRACT(jsonPayload.backend)",
+    "ok": "EXTRACT(jsonPayload.ok)"
   }
 }
 EOF
@@ -253,7 +319,7 @@ write_dashboard_json() {
         "widget": {
           "title": "Eldamo MCP & A2A Observability Guide",
           "text": {
-            "content": "**Row 1:** Built-in Cloud Run infrastructure metrics (status classes, p50/p95 latency, memory vs \`512Mi\` / \`GOMEMLIMIT=440MiB\`, active instances). **Row 2:** 4 low-cardinality log-based counter metrics (\`mcp_tool_calls\`, \`mcp_methods\`, \`oauth_flows\`, \`security_events\`). **Row 3:** Embedded Cloud Logging panels surfacing high-cardinality \`jsonPayload.sub\` (user UID), \`client_id\`, \`remoteIP\`, \`duration_ms\`, and Cloud Trace links without exploding metric cardinality. Full query guide: [docs/observability.md](https://github.com/ghchinoy/eldamoapi/blob/main/docs/observability.md)",
+            "content": "**Row 1:** Built-in Cloud Run infrastructure metrics (status classes, p50/p95 latency, memory vs \`512Mi\` / \`GOMEMLIMIT=440MiB\`, active instances). **Row 2:** 6 low-cardinality log-based counter metrics (\`mcp_tool_calls\`, \`mcp_methods\`, \`mcp_skill_reads\`, \`a2a_skills\`, \`oauth_flows\`, \`security_events\`). **Row 3:** Embedded Cloud Logging panels surfacing high-cardinality \`jsonPayload.sub\` (user UID), \`client_id\`, \`remoteIP\`, \`duration_ms\`, \`cost_usd\`, and Cloud Trace links without exploding metric cardinality. Full query guide: [docs/observability.md](https://github.com/ghchinoy/eldamoapi/blob/main/docs/observability.md)",
             "format": "MARKDOWN"
           }
         }
@@ -535,19 +601,84 @@ write_dashboard_json() {
       {
         "xPos": 0,
         "yPos": 18,
-        "width": 12,
-        "height": 5,
+        "width": 6,
+        "height": 4,
         "widget": {
-          "title": "MCP Calls — Users (sub), Clients (client_id), Tools & Latency (duration_ms)",
-          "logsPanel": {
-            "resourceNames": ["projects/${PROJECT}"],
-            "filter": "${BASE_FILTER} AND jsonPayload.event=\"mcp_request_completed\""
+          "title": "MCP Embedded Skill Reads (skill:// resources)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "\${metric.labels.resource} (ok=\${metric.labels.ok})",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"logging.googleapis.com/user/${M_SKILL_READS}\" resource.type=\"cloud_run_revision\"",
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "perSeriesAligner": "ALIGN_SUM",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.resource",
+                        "metric.label.ok"
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "yAxis": { "label": "reads / 5m", "scale": "LINEAR" }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 18,
+        "width": 6,
+        "height": 4,
+        "widget": {
+          "title": "A2A Skill Executions (by skill, backend & ok)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "\${metric.labels.skill} / \${metric.labels.backend} (ok=\${metric.labels.ok})",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"logging.googleapis.com/user/${M_A2A_SKILLS}\" resource.type=\"cloud_run_revision\"",
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "perSeriesAligner": "ALIGN_SUM",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.skill",
+                        "metric.label.backend",
+                        "metric.label.ok"
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "yAxis": { "label": "skills / 5m", "scale": "LINEAR" }
           }
         }
       },
       {
         "xPos": 0,
-        "yPos": 23,
+        "yPos": 22,
+        "width": 12,
+        "height": 5,
+        "widget": {
+          "title": "MCP & A2A Calls — Users (sub), Clients, Tools/Skills, Resources & Latency",
+          "logsPanel": {
+            "resourceNames": ["projects/${PROJECT}"],
+            "filter": "${BASE_FILTER} AND jsonPayload.event=(\"mcp_request_completed\" OR \"a2a_skill_completed\")"
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 27,
         "width": 6,
         "height": 5,
         "widget": {
@@ -560,7 +691,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 23,
+        "yPos": 27,
         "width": 6,
         "height": 5,
         "widget": {
@@ -582,7 +713,7 @@ Eldamo MCP & A2A Cloud Observability plan
   Config file   : ${ENV_FILE:-none}
   Project       : ${PROJECT}
   Service       : ${SERVICE}
-  Metrics (4)   : ${M_TOOLS}, ${M_METHODS}, ${M_OAUTH}, ${M_SECURITY}
+  Metrics (6)   : ${M_TOOLS}, ${M_METHODS}, ${M_SKILL_READS}, ${M_A2A_SKILLS}, ${M_OAUTH}, ${M_SECURITY}
   Dashboard     : ${DASHBOARD_TITLE}
 PLAN
 
@@ -605,6 +736,8 @@ upsert_metric() {
 
 upsert_metric "$M_TOOLS" "${TMPDIR_OBS}/${M_TOOLS}.json"
 upsert_metric "$M_METHODS" "${TMPDIR_OBS}/${M_METHODS}.json"
+upsert_metric "$M_SKILL_READS" "${TMPDIR_OBS}/${M_SKILL_READS}.json"
+upsert_metric "$M_A2A_SKILLS" "${TMPDIR_OBS}/${M_A2A_SKILLS}.json"
 upsert_metric "$M_OAUTH" "${TMPDIR_OBS}/${M_OAUTH}.json"
 upsert_metric "$M_SECURITY" "${TMPDIR_OBS}/${M_SECURITY}.json"
 

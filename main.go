@@ -622,7 +622,11 @@ func createMCPServer() *mcp.Server {
 			"using enquire_lexicon, get_word_details, get_derivations, get_root_anchors, and get_etymology_graph, " +
 			"read eldamo://word/{id} resources directly, or discover workflow skills via skills/list " +
 			"(e.g. skill://etymology-diagram/SKILL.md, skill://neologism-builder/SKILL.md).",
-		Logger: slog.Default(),
+		// Filter go-sdk's internal server logger to LevelWarn so stateless
+		// Streamable HTTP requests do not emit ephemeral "server session connected"
+		// and "server session disconnected" INFO chatter on every POST. Canonical
+		// request telemetry still logs at LevelInfo via MCPTelemetryMiddleware.
+		Logger: newMinLevelLogger(slog.Default(), slog.LevelWarn),
 		// KeepAlive (JSON-RPC server->client ping) is intentionally omitted:
 		// StreamableHTTPHandler runs in Stateless mode, which rejects server-initiated
 		// requests and causes keepalive pings on subscriptions/listen to fail every 30s.
@@ -925,6 +929,32 @@ func createMCPServer() *mcp.Server {
 	}, eldamoWordResourceHandler)
 
 	return server
+}
+
+// minLevelHandler wraps an slog.Handler to suppress records below minLevel.
+type minLevelHandler struct {
+	handler  slog.Handler
+	minLevel slog.Level
+}
+
+func newMinLevelLogger(base *slog.Logger, minLevel slog.Level) *slog.Logger {
+	return slog.New(&minLevelHandler{handler: base.Handler(), minLevel: minLevel})
+}
+
+func (h *minLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.minLevel && h.handler.Enabled(ctx, level)
+}
+
+func (h *minLevelHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.handler.Handle(ctx, r)
+}
+
+func (h *minLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &minLevelHandler{handler: h.handler.WithAttrs(attrs), minLevel: h.minLevel}
+}
+
+func (h *minLevelHandler) WithGroup(name string) slog.Handler {
+	return &minLevelHandler{handler: h.handler.WithGroup(name), minLevel: h.minLevel}
 }
 
 // setEldamoCacheablePolicy sets SEP-2549 client caching hints. Because Eldamo's

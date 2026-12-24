@@ -1,8 +1,9 @@
 package skills
 
 import (
+	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 )
 
@@ -83,12 +84,52 @@ func UsageLogLine(skill, user string, usage *Usage, latency time.Duration, callE
 	return line
 }
 
-// LogUsage emits one structured log line recording token/cost/latency
-// accounting for a single LLM-backed skill invocation (translate or
-// neologism), regardless of which backend served it — so Vertex Gemini vs.
-// llama.cpp vs. MLX comparisons (see docs/model-evaluation.md) can be read
-// directly from server logs without needing a separate metrics pipeline.
+// LogUsage emits one structured slog record (event="a2a_skill_completed")
+// recording token/cost/latency accounting for a single A2A skill invocation
+// (name-generate, translate, or neologism), regardless of backend — powering
+// Cloud Logging queries and the eldamo_a2a_skills Cloud Monitoring metric.
 // Called on every invocation, success or failure.
 func LogUsage(skill, user string, usage *Usage, latency time.Duration, callErr error) {
-	log.Println(UsageLogLine(skill, user, usage, latency, callErr))
+	status := "ok"
+	ok := true
+	level := slog.LevelInfo
+	if callErr != nil {
+		status = "error"
+		ok = false
+		level = slog.LevelWarn
+	}
+
+	backend, model := "unknown", ""
+	var promptTokens, completionTokens, totalTokens int
+	var cost float64
+	if usage != nil {
+		if usage.Backend != "" {
+			backend = usage.Backend
+		}
+		model = usage.Model
+		promptTokens = usage.PromptTokens
+		completionTokens = usage.CompletionTokens
+		totalTokens = usage.TotalTokens
+		cost = EstimateCostUSD(usage)
+	}
+
+	attrs := []any{
+		"event", "a2a_skill_completed",
+		"skill", skill,
+		"sub", user,
+		"status", status,
+		"ok", ok,
+		"backend", backend,
+		"model", model,
+		"prompt_tokens", promptTokens,
+		"completion_tokens", completionTokens,
+		"total_tokens", totalTokens,
+		"duration_ms", latency.Milliseconds(),
+		"cost_usd", cost,
+	}
+	if callErr != nil {
+		attrs = append(attrs, "error", callErr.Error())
+	}
+
+	slog.Default().Log(context.Background(), level, "a2a skill completed", attrs...)
 }

@@ -1104,8 +1104,13 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 		t.Errorf("prompts/get(etymology-diagram) did not start with Registry.SkillContent")
 	}
 
-	// 8. Telemetry middleware logged skills/list as a canonical mcp_request_completed event.
-	if !strings.Contains(logBuf.String(), `"event":"mcp_request_completed"`) || !strings.Contains(logBuf.String(), `"method":"skills/list"`) {
-		t.Errorf("expected mcp_request_completed log for method=skills/list, got:\n%s", logBuf.String())
+	// 8. Telemetry middleware logged skills/list as a canonical mcp_request_completed event,
+	// while go-sdk stateless session connect/disconnect INFO chatter is suppressed.
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, `"event":"mcp_request_completed"`) || !strings.Contains(logOut, `"method":"skills/list"`) {
+		t.Errorf("expected mcp_request_completed log for method=skills/list, got:\n%s", logOut)
+	}
+	if strings.Contains(logOut, `"server session connected"`) || strings.Contains(logOut, `"server session disconnected"`) {
+		t.Errorf("expected stateless go-sdk session connect/disconnect INFO logs to be suppressed, got:\n%s", logOut)
 	}
 }
