@@ -18,6 +18,7 @@ import (
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
 	"github.com/ghchinoy/mcpkit/netsec"
+	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -602,6 +603,13 @@ func createMCPServer() *mcp.Server {
 		},
 	}
 
+	skillOpts := eldamoSkillOptions()
+	caps := &mcp.ServerCapabilities{}
+	// Explicitly disable the deprecated MCP logging capability (SEP-2577);
+	// tools, prompts, resources, and completions are inferred from registrations,
+	// while SEP-2640 io.modelcontextprotocol/skills is advertised explicitly.
+	mcpskills.ApplyCapabilities(caps, skillOpts)
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:        "eldamo-mcp-server",
 		Title:       "Eldamo Elvish Lexicon",
@@ -612,16 +620,15 @@ func createMCPServer() *mcp.Server {
 	}, &mcp.ServerOptions{
 		Instructions: "Search Tolkien's Elvish languages (Quenya, Sindarin, Primitive Elvish, Old Noldorin) " +
 			"using enquire_lexicon, get_word_details, get_derivations, get_root_anchors, and get_etymology_graph, " +
-			"or read eldamo://word/{id} resources directly.",
+			"read eldamo://word/{id} resources directly, or discover workflow skills via skills/list " +
+			"(e.g. skill://etymology-diagram/SKILL.md, skill://neologism-builder/SKILL.md).",
 		Logger: slog.Default(),
 		// KeepAlive (JSON-RPC server->client ping) is intentionally omitted:
 		// StreamableHTTPHandler runs in Stateless mode, which rejects server-initiated
 		// requests and causes keepalive pings on subscriptions/listen to fail every 30s.
 		// Transport-level SSE heartbeats are handled by StreamKeepAlive instead.
-		SchemaCache: eldamoSchemaCache,
-		// Explicitly disable the deprecated MCP logging capability (SEP-2577);
-		// tools, prompts, resources, and completions are inferred from registrations.
-		Capabilities:      &mcp.ServerCapabilities{},
+		SchemaCache:       eldamoSchemaCache,
+		Capabilities:      caps,
 		SetCacheable:      setEldamoCacheablePolicy,
 		CompletionHandler: eldamoCompletionHandler,
 	})
@@ -630,6 +637,14 @@ func createMCPServer() *mcp.Server {
 		claimsTelemetryMiddleware(slog.Default()),
 		telemetry.MCPTelemetryMiddleware(slog.Default()),
 	)
+
+	// Attach SEP-2640 Agent Skills (skills/list, skills/get, resources/directory/read,
+	// and skill:// resources/read) from the shared compile-time embedded registry.
+	if reg := eldamoSkillRegistry(); reg != nil {
+		if err := reg.Attach(server); err != nil {
+			log.Printf("[MCP] Failed to attach SEP-2640 skills registry: %v", err)
+		}
+	}
 
 	// Register tools using type-safe AddTool helper with explicit ToolAnnotations.
 	// In-memory lexicon tools are closed-world and idempotent; TTS calls an external service.
@@ -732,7 +747,7 @@ func createMCPServer() *mcp.Server {
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		text := req.Params.Arguments["text"]
 		lang := req.Params.Arguments["language"]
-		promptText := translateSkillMD
+		promptText := skillMarkdown("tolkien-translation")
 		if lang != "" {
 			promptText += fmt.Sprintf("\n\nTarget Language: %s", lang)
 		}
@@ -763,7 +778,7 @@ func createMCPServer() *mcp.Server {
 		concepts := req.Params.Arguments["concepts"]
 		lang := req.Params.Arguments["language"]
 		gender := req.Params.Arguments["gender"]
-		promptText := nameGenSkillMD
+		promptText := skillMarkdown("tolkien-name-generator")
 		if concepts != "" {
 			promptText += fmt.Sprintf("\n\nName concept / request: %s", concepts)
 		}
@@ -795,7 +810,7 @@ func createMCPServer() *mcp.Server {
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		concept := req.Params.Arguments["concept"]
 		lang := req.Params.Arguments["language"]
-		promptText := neologismSkillMD
+		promptText := skillMarkdown("neologism-builder")
 		if concept != "" {
 			promptText += fmt.Sprintf("\n\nConcept to coin: %s", concept)
 		}
@@ -824,7 +839,7 @@ func createMCPServer() *mcp.Server {
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		word := req.Params.Arguments["word"]
 		lang := req.Params.Arguments["language"]
-		promptText := etymologyDiagramSkillMD
+		promptText := skillMarkdown("etymology-diagram")
 		if word != "" {
 			promptText += fmt.Sprintf("\n\nTarget word or neologism to diagram: %s", word)
 		}
@@ -913,11 +928,20 @@ func createMCPServer() *mcp.Server {
 }
 
 // setEldamoCacheablePolicy sets SEP-2549 client caching hints. Because Eldamo's
-// lexicon is compiled into the binary (data/eldamo.jsonl.gz), word entries,
-// lexicon stats, and catalog lists are immutable for the lifetime of a deployment.
+// lexicon and embedded Agent Skills are compiled into the binary, word entries,
+// lexicon stats, skill:// resources, and catalog lists are immutable for the
+// lifetime of a deployment.
 func setEldamoCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cacheable) {
-	switch req.GetParams().(type) {
+	switch p := req.GetParams().(type) {
 	case *mcp.ReadResourceParams:
+		if mcpskills.IsSkillResourceURI(p.URI) || strings.HasPrefix(p.URI, "eldamo://") {
+			cacheable.TTLMs = eldamoResourceCacheTTLMs
+			cacheable.CacheScope = "public"
+			return
+		}
+		cacheable.TTLMs = eldamoListCacheTTLMs
+		cacheable.CacheScope = "public"
+	case *mcpskills.ListSkillsParams, *mcpskills.GetSkillParams, *mcpskills.ReadResourceDirectoryParams:
 		cacheable.TTLMs = eldamoResourceCacheTTLMs
 		cacheable.CacheScope = "public"
 	default:

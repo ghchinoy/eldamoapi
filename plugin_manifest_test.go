@@ -238,16 +238,57 @@ func TestSkillsDiscovery_Valid(t *testing.T) {
 }
 
 func TestEmbeddedSkills_NonEmpty(t *testing.T) {
-	if translateSkillMD == "" {
-		t.Error("Embedded translateSkillMD is empty")
+	reg, err := loadEldamoSkillRegistry()
+	if err != nil {
+		t.Fatalf("loadEldamoSkillRegistry failed: %v", err)
 	}
-	if neologismSkillMD == "" {
-		t.Error("Embedded neologismSkillMD is empty")
+
+	wantSkills := []string{
+		"tolkien-translation",
+		"neologism-builder",
+		"tolkien-name-generator",
+		"etymology-diagram",
 	}
-	if nameGenSkillMD == "" {
-		t.Error("Embedded nameGenSkillMD is empty")
+	if got := len(reg.Skills()); got != len(wantSkills) {
+		t.Fatalf("reg.Skills() count = %d, want %d", got, len(wantSkills))
 	}
-	if etymologyDiagramSkillMD == "" {
-		t.Error("Embedded etymologyDiagramSkillMD is empty")
+
+	for _, name := range wantSkills {
+		content, ok := reg.SkillContent(name)
+		if !ok || len(content) == 0 {
+			t.Errorf("reg.SkillContent(%q) = (%d bytes, %v), want non-empty skill", name, len(content), ok)
+		}
+	}
+
+	diag, ok := reg.SkillByURI("skill://etymology-diagram/SKILL.md")
+	if !ok {
+		t.Fatal("reg.SkillByURI(\"skill://etymology-diagram/SKILL.md\") not found")
+	}
+	if len(diag.Resources) != 3 {
+		t.Fatalf("etymology-diagram resources count = %d, want 3 (SKILL.md, scripts/mithlond.gvpr, scripts/render.sh)", len(diag.Resources))
+	}
+
+	wantURIs := map[string]bool{
+		"skill://etymology-diagram/SKILL.md":              false,
+		"skill://etymology-diagram/scripts/mithlond.gvpr": false,
+		"skill://etymology-diagram/scripts/render.sh":     false,
+	}
+	for _, res := range diag.Resources {
+		if _, known := wantURIs[res.URI]; !known {
+			t.Errorf("unexpected etymology-diagram resource URI %q", res.URI)
+			continue
+		}
+		wantURIs[res.URI] = true
+		if !strings.HasPrefix(res.Digest, "sha256:") || len(res.Digest) != len("sha256:")+64 {
+			t.Errorf("resource %q has invalid digest %q", res.URI, res.Digest)
+		}
+		if res.Size <= 0 {
+			t.Errorf("resource %q has non-positive size %d", res.URI, res.Size)
+		}
+	}
+	for uri, seen := range wantURIs {
+		if !seen {
+			t.Errorf("etymology-diagram missing expected resource %q", uri)
+		}
 	}
 }

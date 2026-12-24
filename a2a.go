@@ -170,8 +170,8 @@ func translateModelName() string {
 func buildDeps() *skills.Deps {
 	d := &skills.Deps{
 		Index:       lexiconIndex,
-		TranslateMD: translateSkillMD,
-		NeologismMD: neologismSkillMD,
+		TranslateMD: skillMarkdown("tolkien-translation"),
+		NeologismMD: skillMarkdown("neologism-builder"),
 	}
 	switch {
 	case localLLMEnabled():

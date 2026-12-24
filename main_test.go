@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
+	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/golang-jwt/jwt/v5"
@@ -138,8 +141,9 @@ func TestIntegrationServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to list resources: %v", err)
 	}
-	if len(resourcesResult.Resources) != 2 {
-		t.Errorf("Expected 2 resources, got %d", len(resourcesResult.Resources))
+	// 2 eldamo:// static resources + 6 embedded skill:// files (4 SKILL.md + mithlond.gvpr + render.sh).
+	if len(resourcesResult.Resources) != 8 {
+		t.Errorf("cs.ListResources() count = %d, want 8 (2 eldamo:// + 6 skill://)", len(resourcesResult.Resources))
 	}
 	readCardRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "eldamo://agent-card"})
 	if err != nil {
@@ -887,5 +891,221 @@ func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
 	}
 	if resCache.TTLMs != eldamoResourceCacheTTLMs || resCache.CacheScope != "public" {
 		t.Errorf("setEldamoCacheablePolicy(ReadResource) = %+v, want ttl=%d scope=public", resCache, eldamoResourceCacheTTLMs)
+	}
+}
+
+func TestSEP2640SkillsExtension(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	server := createMCPServer()
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	postRPC := func(id int, method string, params map[string]any, mcpName string) (int, map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal(%s) failed: %v", method, err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("http.NewRequest(%s) failed: %v", method, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+		req.Header.Set("Mcp-Method", method)
+		if mcpName != "" {
+			req.Header.Set("Mcp-Name", mcpName)
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s failed: %v", method, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(resp.Body)
+		text := body.String()
+		jsonLine := text
+		for line := range strings.SplitSeq(text, "\n") {
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				jsonLine = after
+				break
+			}
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(jsonLine), &out); err != nil {
+			t.Fatalf("unmarshal %s response (%q) failed: %v", method, text, err)
+		}
+		return len(jsonLine), out
+	}
+
+	requireResult := func(method string, resp map[string]any) map[string]any {
+		t.Helper()
+		res, ok := resp["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("RPC %s returned non-result payload: %v", method, resp)
+		}
+		return res
+	}
+
+	v26Meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "sep2640-test", "version": "1.0.0"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+
+	// 1. server/discover advertises io.modelcontextprotocol/skills (directoryRead: true)
+	// and preserves omission of deprecated SEP-2577 logging.
+	_, discRaw := postRPC(1, "server/discover", map[string]any{"_meta": v26Meta}, "")
+	disc := requireResult("server/discover", discRaw)
+	caps := disc["capabilities"].(map[string]any)
+	if _, hasLogging := caps["logging"]; hasLogging {
+		t.Errorf("server/discover unexpectedly advertised deprecated logging capability: %v", caps["logging"])
+	}
+	exts := caps["extensions"].(map[string]any)
+	skillsExt := exts[mcpskills.ExtensionID].(map[string]any)
+	if skillsExt["directoryRead"] != true {
+		t.Errorf("server/discover extensions[%q] = %v, want directoryRead=true", mcpskills.ExtensionID, skillsExt)
+	}
+
+	// 2. skills/list returns all 4 skills with resultType="complete" and 1h public cacheability.
+	_, listRaw := postRPC(2, "skills/list", map[string]any{"_meta": v26Meta}, "")
+	listRes := requireResult("skills/list", listRaw)
+	if listRes["resultType"] != "complete" {
+		t.Errorf("skills/list resultType = %v, want complete", listRes["resultType"])
+	}
+	if listRes["ttlMs"] != float64(eldamoResourceCacheTTLMs) || listRes["cacheScope"] != "public" {
+		t.Errorf("skills/list cacheability = (ttlMs=%v, scope=%v), want (%d, public)",
+			listRes["ttlMs"], listRes["cacheScope"], eldamoResourceCacheTTLMs)
+	}
+	skillList := listRes["skills"].([]any)
+	if len(skillList) != 4 {
+		t.Fatalf("skills/list count = %d, want 4", len(skillList))
+	}
+
+	// 3. skills/get returns skill://etymology-diagram/SKILL.md and -32602 for unknown URI.
+	_, getRaw := postRPC(3, "skills/get", map[string]any{
+		"_meta": v26Meta,
+		"uri":   "skill://etymology-diagram/SKILL.md",
+	}, "")
+	getRes := requireResult("skills/get", getRaw)
+	if getRes["resultType"] != "complete" {
+		t.Errorf("skills/get resultType = %v, want complete", getRes["resultType"])
+	}
+	diagSkill := getRes["skill"].(map[string]any)
+	diagResources := diagSkill["resources"].([]any)
+	if len(diagResources) != 3 {
+		t.Fatalf("skills/get(etymology-diagram) resources len = %d, want 3", len(diagResources))
+	}
+	advertised := make(map[string]struct {
+		digest string
+		size   int64
+	}, len(diagResources))
+	for _, r := range diagResources {
+		rm := r.(map[string]any)
+		advertised[rm["uri"].(string)] = struct {
+			digest string
+			size   int64
+		}{
+			digest: rm["digest"].(string),
+			size:   int64(rm["size"].(float64)),
+		}
+	}
+
+	_, errRaw := postRPC(4, "skills/get", map[string]any{
+		"_meta": v26Meta,
+		"uri":   "skill://does-not-exist/SKILL.md",
+	}, "")
+	rpcErr, ok := errRaw["error"].(map[string]any)
+	if !ok || rpcErr["code"] != float64(-32602) {
+		t.Errorf("skills/get(unknown) error = %v, want JSON-RPC code -32602", errRaw["error"])
+	}
+
+	// 4. resources/directory/read lists skill://etymology-diagram and skill://etymology-diagram/scripts.
+	_, dirRaw := postRPC(5, "resources/directory/read", map[string]any{
+		"_meta": v26Meta,
+		"uri":   "skill://etymology-diagram",
+	}, "")
+	dirRes := requireResult("resources/directory/read", dirRaw)
+	if len(dirRes["resources"].([]any)) != 2 {
+		t.Errorf("resources/directory/read(skill://etymology-diagram) count = %d, want 2", len(dirRes["resources"].([]any)))
+	}
+
+	_, scriptsDirRaw := postRPC(6, "resources/directory/read", map[string]any{
+		"_meta": v26Meta,
+		"uri":   "skill://etymology-diagram/scripts",
+	}, "")
+	scriptsDirRes := requireResult("resources/directory/read", scriptsDirRaw)
+	if len(scriptsDirRes["resources"].([]any)) != 2 {
+		t.Errorf("resources/directory/read(skill://etymology-diagram/scripts) count = %d, want 2", len(scriptsDirRes["resources"].([]any)))
+	}
+
+	// 5. resources/read returns exact raw bytes matching advertised SHA-256 digest and size.
+	for i, uri := range []string{
+		"skill://etymology-diagram/SKILL.md",
+		"skill://etymology-diagram/scripts/mithlond.gvpr",
+		"skill://etymology-diagram/scripts/render.sh",
+	} {
+		_, readRaw := postRPC(10+i, "resources/read", map[string]any{
+			"_meta": v26Meta,
+			"uri":   uri,
+		}, uri)
+		readRes := requireResult("resources/read", readRaw)
+		contents := readRes["contents"].([]any)
+		if len(contents) != 1 {
+			t.Fatalf("resources/read(%q) contents len = %d, want 1", uri, len(contents))
+		}
+		text := contents[0].(map[string]any)["text"].(string)
+		rawBytes := []byte(text)
+		sum := sha256.Sum256(rawBytes)
+		gotDigest := "sha256:" + hex.EncodeToString(sum[:])
+
+		want := advertised[uri]
+		if int64(len(rawBytes)) != want.size {
+			t.Errorf("resources/read(%q) byte size = %d, want %d", uri, len(rawBytes), want.size)
+		}
+		if gotDigest != want.digest {
+			t.Errorf("resources/read(%q) sha256 = %q, want %q", uri, gotDigest, want.digest)
+		}
+	}
+
+	// 6. setEldamoCacheablePolicy marks skill:// resources public with eldamoResourceCacheTTLMs.
+	var skillResCache mcp.Cacheable
+	setEldamoCacheablePolicy(t.Context(), &mcp.ReadResourceRequest{
+		Params: &mcp.ReadResourceParams{URI: "skill://etymology-diagram/SKILL.md"},
+	}, &skillResCache)
+	if skillResCache.TTLMs != eldamoResourceCacheTTLMs || skillResCache.CacheScope != "public" {
+		t.Errorf("setEldamoCacheablePolicy(skill://) = %+v, want ttl=%d scope=public", skillResCache, eldamoResourceCacheTTLMs)
+	}
+
+	// 7. Legacy prompts/get wrapper still serves the exact embedded skill content.
+	_, promptRaw := postRPC(20, "prompts/get", map[string]any{
+		"_meta":     v26Meta,
+		"name":      "etymology-diagram",
+		"arguments": map[string]any{"word": "Elendil", "language": "quenya"},
+	}, "etymology-diagram")
+	promptRes := requireResult("prompts/get", promptRaw)
+	msgs := promptRes["messages"].([]any)
+	promptText := msgs[0].(map[string]any)["content"].(map[string]any)["text"].(string)
+	if !strings.HasPrefix(promptText, skillMarkdown("etymology-diagram")) {
+		t.Errorf("prompts/get(etymology-diagram) did not start with Registry.SkillContent")
+	}
+
+	// 8. Telemetry middleware logged skills/list as a canonical mcp_request_completed event.
+	if !strings.Contains(logBuf.String(), `"event":"mcp_request_completed"`) || !strings.Contains(logBuf.String(), `"method":"skills/list"`) {
+		t.Errorf("expected mcp_request_completed log for method=skills/list, got:\n%s", logBuf.String())
 	}
 }
