@@ -2,7 +2,7 @@
 
 `eldamo-server` emits structured Cloud Logging JSON (`severity`, `message`, `logging.googleapis.com/trace`, `remoteIP`) via `github.com/ghchinoy/mcpkit/telemetry` and ships an idempotent [`scripts/observability.sh`](../scripts/observability.sh) bootstrap script that creates **6 low-cardinality Cloud Logging counter metrics** and a **3-row Cloud Monitoring dashboard** (`Eldamo MCP & A2A (<service>)`).
 
-To keep log noise and Cloud Logging costs low in stateless Streamable HTTP mode, `mcp.ServerOptions.Logger` is filtered to `slog.LevelWarn` (suppressing ephemeral `server session connected` / `disconnected` `INFO` lines on every POST) while canonical `mcp_request_completed` and `a2a_skill_completed` events emit at `INFO`.
+To keep log noise and Cloud Logging costs low in stateless Streamable HTTP mode, `mcp.ServerOptions.Logger` uses `telemetry.StatelessServerLogger(slog.Default())` (`mcpkit v0.2.1`, `slog.LevelWarn`) to suppress ephemeral `server session connected` / `disconnected` `INFO` lines on every POST while canonical `mcp_request_completed` (with `client_name`, `client_version`, and `duration_us`) and `a2a_skill_completed` events emit at `INFO`.
 
 ```bash
 ./scripts/observability.sh --dry-run
@@ -16,7 +16,7 @@ To keep log noise and Cloud Logging costs low in stateless Streamable HTTP mode,
 To keep Cloud Monitoring costs near `$0` and avoid metric cardinality blow-ups:
 
 * **Bounded labels go in Cloud Logging counter metrics (Row 2):** `tool`, `method`, `resource` (`skill://` only — 6 embedded files), `skill`, `backend`, `transport`, `protocol_version`, `ok`, `event`, `reason`, `bucket`, HTTP `status`.
-* **High-cardinality user/client fields stay in structured logs (Row 3 & Log Analytics):** `jsonPayload.sub` (Firebase UID), `jsonPayload.client_id` (CIMD URL or DCR client ID), `jsonPayload.remoteIP` (extracted right-to-left via `TRUSTED_PROXY_HOPS=1`), `jsonPayload.duration_ms`, `jsonPayload.cost_usd`, and `trace` (`projects/<project>/traces/<id>`).
+* **High-cardinality user/client fields stay in structured logs (Row 3 & Log Analytics):** `jsonPayload.sub` (Firebase UID), `jsonPayload.client_id` (CIMD URL or DCR client ID), `jsonPayload.client_name` / `jsonPayload.client_version` (from MCP `clientInfo` or sanitized `User-Agent` product fallback), `jsonPayload.remoteIP` (extracted right-to-left via `TRUSTED_PROXY_HOPS=1`), `jsonPayload.duration_ms`, `jsonPayload.duration_us`, `jsonPayload.cost_usd`, and `trace` (`projects/<project>/traces/<id>`).
 
 Every completed MCP call emits a single canonical `jsonPayload.event="mcp_request_completed"` record:
 
@@ -28,11 +28,14 @@ Every completed MCP call emits a single canonical `jsonPayload.event="mcp_reques
   "tool": "enquire_lexicon",
   "sub": "uoKAVwcQpwXDyP0KOyWog3snAd23",
   "client_id": "https://www.mithlond.com/metadata.json",
+  "client_name": "opencode",
+  "client_version": "1.2.3",
   "remoteIP": "216.110.162.123",
   "path": "/sse",
   "transport": "streamable-http",
   "protocol_version": "2026-07-28",
   "duration_ms": 6,
+  "duration_us": 6120,
   "ok": true,
   "is_error": false
 }
