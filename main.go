@@ -612,10 +612,12 @@ func createMCPServer() *mcp.Server {
 		Instructions: "Search Tolkien's Elvish languages (Quenya, Sindarin, Primitive Elvish, Old Noldorin) " +
 			"using enquire_lexicon, get_word_details, get_derivations, and get_root_anchors, or read " +
 			"eldamo://word/{id} resources directly.",
-		Logger:                    slog.Default(),
-		KeepAlive:                 30 * time.Second,
-		KeepAliveFailureThreshold: 3,
-		SchemaCache:               eldamoSchemaCache,
+		Logger: slog.Default(),
+		// KeepAlive (JSON-RPC server->client ping) is intentionally omitted:
+		// StreamableHTTPHandler runs in Stateless mode, which rejects server-initiated
+		// requests and causes keepalive pings on subscriptions/listen to fail every 30s.
+		// Transport-level SSE heartbeats are handled by StreamKeepAlive instead.
+		SchemaCache: eldamoSchemaCache,
 		// Explicitly disable the deprecated MCP logging capability (SEP-2577);
 		// tools, prompts, resources, and completions are inferred from registrations.
 		Capabilities:      &mcp.ServerCapabilities{},

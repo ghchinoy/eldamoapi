@@ -145,7 +145,8 @@ gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
 # GCP_REGION which is the Cloud Run deploy region). Newer models (gemini-3.x) use
 # "global"; regional endpoints (us-central1) serve older model generations.
 GEMINI_LOCATION="${GEMINI_LOCATION:-global}"
-ENV_VARS="FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID,FIREBASE_DATABASE=$FIREBASE_DATABASE,JWT_SIGNING_KEY=$JWT_SIGNING_KEY,GCP_PROJECT=$GCP_PROJECT,GEMINI_LOCATION=$GEMINI_LOCATION,CACHE_BUSTER=$(date +%s)"
+GOMEMLIMIT="${GOMEMLIMIT:-440MiB}"
+ENV_VARS="FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID,FIREBASE_DATABASE=$FIREBASE_DATABASE,JWT_SIGNING_KEY=$JWT_SIGNING_KEY,GCP_PROJECT=$GCP_PROJECT,GEMINI_LOCATION=$GEMINI_LOCATION,GOMEMLIMIT=$GOMEMLIMIT,CACHE_BUSTER=$(date +%s)"
 if [ -n "${ELVISH_TTS_URL:-}" ]; then
     ENV_VARS="$ENV_VARS,ELVISH_TTS_URL=$ELVISH_TTS_URL"
     echo "-> Configured with TTS Service URL: $ELVISH_TTS_URL"
@@ -160,7 +161,9 @@ echo "Deploying..."
 
 # Build and Deploy using Google Cloud Build (source-based deployment)
 # - --service-account binds our dedicated, minimal runner SA
-# - --memory 256Mi and --cpu 1 keep resource footprint very low and cost-efficient
+# - --memory 512Mi (with GOMEMLIMIT=440MiB) gives comfortable GC headroom above
+#   the 22k-word in-memory index under 30+ parallel MCP tool-call fan-out bursts
+#   (256Mi OOM-killed under concurrent opencode bursts)
 # - --session-affinity ensures sticky routing to the same container for SSE sessions
 # - --timeout 3600 raises the Cloud Run request timeout from the default 300s to 1 hour.
 #   The Streamable HTTP MCP transport holds long-lived GET /sse streaming connections
@@ -176,7 +179,7 @@ fi
 gcloud run deploy "$SERVICE_NAME" \
     --source "$PROJECT_ROOT" \
     --region "$GCP_REGION" \
-    --memory "256Mi" \
+    --memory "512Mi" \
     --cpu "1" \
     --port "8080" \
     --service-account "$SERVICE_ACCOUNT_EMAIL" \
