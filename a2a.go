@@ -522,11 +522,12 @@ func (e *extendedCardProducer) ExtendedCard(ctx context.Context, _ *a2a.GetExten
 }
 
 // requestBaseURL derives the public scheme://host for the current request via
-// mcpkit/authutil, defaulting non-loopback hosts to https when PUBLIC_BASE_URL
-// and X-Forwarded-Proto are unset (preserving Cloud Run & httptest behavior).
+// mcpkit/authutil.RequestBaseURLWithProxyHops, honoring X-Forwarded-Host/Proto
+// only when TRUSTED_PROXY_HOPS > 0 and defaulting non-loopback hosts to https
+// when PUBLIC_BASE_URL is unset (preserving Cloud Run & httptest behavior).
 func requestBaseURL(r *http.Request) string {
 	publicBaseURL := os.Getenv("PUBLIC_BASE_URL")
-	base := authutil.RequestBaseURL(r, publicBaseURL)
+	base := authutil.RequestBaseURLWithProxyHops(r, publicBaseURL, trustedProxyHops)
 	if strings.HasPrefix(base, "http://") && strings.TrimSpace(publicBaseURL) == "" {
 		host := strings.TrimPrefix(base, "http://")
 		if !strings.HasPrefix(host, "localhost:") && !strings.HasPrefix(host, "127.0.0.1:") &&

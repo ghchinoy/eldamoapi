@@ -102,7 +102,34 @@ func TestAgentCardHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("X-Forwarded-Host overrides r.Host", func(t *testing.T) {
+	t.Run("X-Forwarded-Host ignored when trustedProxyHops is 0", func(t *testing.T) {
+		origHops := trustedProxyHops
+		trustedProxyHops = 0
+		t.Cleanup(func() { trustedProxyHops = origHops })
+
+		req := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
+		req.Host = "127.0.0.1:8099"
+		req.Header.Set("X-Forwarded-Host", "evil.example")
+		w := httptest.NewRecorder()
+		handleAgentCard(w, req)
+
+		var card map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &card); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		ifaces := card["supportedInterfaces"].([]any)
+		iface := ifaces[0].(map[string]any)
+		got := iface["url"].(string)
+		if !strings.HasPrefix(got, "http://127.0.0.1:8099") {
+			t.Errorf("expected untrusted X-Forwarded-Host to be ignored, got %s", got)
+		}
+	})
+
+	t.Run("X-Forwarded-Host overrides r.Host when trustedProxyHops > 0", func(t *testing.T) {
+		origHops := trustedProxyHops
+		trustedProxyHops = 1
+		t.Cleanup(func() { trustedProxyHops = origHops })
+
 		req := httptest.NewRequest(http.MethodGet, "/.well-known/agent-card.json", nil)
 		req.Host = "127.0.0.1:8099"
 		req.Header.Set("X-Forwarded-Host", "eldamo.cloudrun.app")
@@ -116,8 +143,8 @@ func TestAgentCardHandler(t *testing.T) {
 		ifaces := card["supportedInterfaces"].([]any)
 		iface := ifaces[0].(map[string]any)
 		got := iface["url"].(string)
-		if !strings.Contains(got, "eldamo.cloudrun.app") {
-			t.Errorf("expected X-Forwarded-Host in URL, got %s", got)
+		if got != "https://eldamo.cloudrun.app/a2a" {
+			t.Errorf("expected https://eldamo.cloudrun.app/a2a, got %s", got)
 		}
 	})
 
