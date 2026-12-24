@@ -1,9 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/ghchinoy/eldamoapi/data"
@@ -21,21 +18,10 @@ func TestSearchForWords(t *testing.T) {
 	}
 
 	targets := []string{"shaft", "spear", "arrow", "rod", "stem", "pole"}
-
-	fmt.Println("--- START SEARCH RESULTS ---")
-	for id, w := range idx.Words {
-		match := false
-		for _, target := range targets {
-			if strings.Contains(strings.ToLower(w.Word), strings.ToLower(target)) ||
-				strings.Contains(strings.ToLower(w.Gloss), strings.ToLower(target)) {
-				match = true
-				break
-			}
-		}
-		if match {
-			wBytes, _ := json.MarshalIndent(w, "", "  ")
-			fmt.Printf("ID: %s | Word: %s (%s, %s)\n%s\n\n", id, w.Word, w.Language, w.Speech, string(wBytes))
+	for _, target := range targets {
+		matches := idx.SearchKeyword(target, "", "", "")
+		if len(matches) == 0 {
+			t.Errorf("expected non-zero keyword search matches for %q", target)
 		}
 	}
-	fmt.Println("--- END SEARCH RESULTS ---")
 }

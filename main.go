@@ -961,7 +961,14 @@ func createMCPServer() *mcp.Server {
 			"total_words": len(lexiconIndex.Words),
 			"keywords":    len(lexiconIndex.InvertedMap),
 		}
-		data, err := json.MarshalIndent(stats, "", "  ")
+		if manifest, err := data.GetManifest(); err == nil {
+			stats["eldamo_version"] = manifest.EldamoVersion
+			stats["source_tag"] = manifest.SourceTag
+			stats["source_commit"] = manifest.SourceCommit
+			stats["bundle_sha256"] = manifest.BundleSHA256
+			stats["generated_at"] = manifest.GeneratedAt
+		}
+		encoded, err := json.MarshalIndent(stats, "", "  ")
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal lexicon stats resource: %w", err)
 		}
@@ -970,7 +977,7 @@ func createMCPServer() *mcp.Server {
 				{
 					URI:      "eldamo://lexicon/stats",
 					MIMEType: "application/json",
-					Text:     string(data),
+					Text:     string(encoded),
 				},
 			},
 		}, nil
@@ -1108,7 +1115,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize search index: %v", err)
 	}
-	log.Printf("Successfully loaded search index with %d words.", len(lexiconIndex.Words))
+	if manifest, err := data.GetManifest(); err == nil && manifest.EldamoVersion != "" {
+		log.Printf("Successfully loaded search index with %d words (Eldamo %s).", len(lexiconIndex.Words), manifest.EldamoVersion)
+	} else {
+		log.Printf("Successfully loaded search index with %d words.", len(lexiconIndex.Words))
+	}
 
 	server := createMCPServer()
 

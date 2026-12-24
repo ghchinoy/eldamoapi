@@ -1,0 +1,9 @@
+{
+  "eldamo_version": "0.8.14",
+  "source_repo": "https://github.com/pfstrack/eldamo",
+  "source_tag": "v0.8.14",
+  "source_commit": "35c48268993dcab6365c731d7b04883f3166a644",
+  "word_count": 22674,
+  "bundle_sha256": "f988bf4ddd0a88aa90e81ee7758cb5d31df155599a2baa46ae4253a28f422c70",
+  "generated_at": "2026-12-24T03:30:37Z"
+}

@@ -51,6 +51,10 @@ generate:
 	@echo "Running code generation..."
 	go generate ./...
 
+## check-eldamo: Check whether a newer upstream pfstrack/eldamo release is available
+check-eldamo:
+	@./scripts/check-eldamo-upstream.sh
+
 ## clean: Clean compiled binaries and local test artifacts
 clean:
 	@echo "Cleaning up..."

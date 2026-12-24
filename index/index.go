@@ -34,6 +34,7 @@ type FlatWord struct {
 	NotesCleaned string   `json:"notes_cleaned,omitempty"`
 	Refs         []string `json:"refs,omitempty"`
 	Derivs       []string `json:"derivs,omitempty"`
+	Precursors   []string `json:"precursors,omitempty"`
 }
 
 // TrieNode represents a single node in the prefix tree
@@ -128,6 +129,10 @@ func NewIndex(jsonData []byte) (*Index, error) {
 		DerivsTarget: make(map[string][]string),
 	}
 
+	var orderedWords []*FlatWord
+	byWord := make(map[string][]*FlatWord)
+	byWordLower := make(map[string][]*FlatWord)
+
 	reader := bufio.NewReader(bytes.NewReader(jsonData))
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -147,26 +152,23 @@ func NewIndex(jsonData []byte) (*Index, error) {
 			return nil, err
 		}
 
-		// 1. Map by ID
-		idx.Words[word.ID] = &word
+		w := &word
+		orderedWords = append(orderedWords, w)
+
+		// 1. Map by ID and form lookup tables (for second-pass derivation resolution)
+		idx.Words[w.ID] = w
+		if w.Word != "" {
+			byWord[w.Word] = append(byWord[w.Word], w)
+			lower := strings.ToLower(w.Word)
+			byWordLower[lower] = append(byWordLower[lower], w)
+		}
 
 		// 2. Insert into Trie
-		idx.Trie.Insert(word.Word, word.ID)
+		idx.Trie.Insert(w.Word, w.ID)
 
-		// 3. Populate Derivations Maps
-		// Eldamo flat schema captures refs and derivs. Let's record them.
-		for _, refID := range word.Refs {
-			idx.DerivsSource[word.ID] = append(idx.DerivsSource[word.ID], refID)
-			idx.DerivsTarget[refID] = append(idx.DerivsTarget[refID], word.ID)
-		}
-		for _, derivID := range word.Derivs {
-			idx.DerivsTarget[word.ID] = append(idx.DerivsTarget[word.ID], derivID)
-			idx.DerivsSource[derivID] = append(idx.DerivsSource[derivID], word.ID)
-		}
-
-		// 4. Tokenize for Inverted Index
+		// 3. Tokenize for Inverted Index
 		// Index fields: word, gloss, ngloss, and cleaned notes
-		tokenSource := word.Word + " " + word.Gloss + " " + word.NGloss + " " + word.NotesCleaned
+		tokenSource := w.Word + " " + w.Gloss + " " + w.NGloss + " " + w.NotesCleaned
 		tokens := tokenize(tokenSource)
 
 		// Deduplicate tokens per word to avoid duplicate reference overhead
@@ -174,12 +176,192 @@ func NewIndex(jsonData []byte) (*Index, error) {
 		for _, token := range tokens {
 			if !seenTokens[token] {
 				seenTokens[token] = true
-				idx.InvertedMap[token] = append(idx.InvertedMap[token], word.ID)
+				idx.InvertedMap[token] = append(idx.InvertedMap[token], w.ID)
+			}
+		}
+	}
+
+	// 4. Second pass: populate derivation maps now that all word IDs and forms are known.
+	// In Eldamo's schema, word.Derivs lists ancestor forms (what word derives FROM),
+	// while word.Refs mostly holds textual citations (though synthetic/legacy datasets
+	// may place numeric ancestor page IDs in Refs).
+	addAncestorEdge := func(childID, ancestorID string) {
+		if childID == "" || ancestorID == "" || childID == ancestorID {
+			return
+		}
+		idx.DerivsSource[childID] = appendUnique(idx.DerivsSource[childID], ancestorID)
+		idx.DerivsTarget[ancestorID] = appendUnique(idx.DerivsTarget[ancestorID], childID)
+	}
+
+	for _, w := range orderedWords {
+		for _, refID := range w.Refs {
+			if _, ok := idx.Words[refID]; ok {
+				addAncestorEdge(w.ID, refID)
+			}
+		}
+		for _, deriv := range w.Derivs {
+			if ancID := resolveAncestorID(w, deriv, idx.Words, byWord, byWordLower); ancID != "" {
+				addAncestorEdge(w.ID, ancID)
 			}
 		}
 	}
 
 	return idx, nil
+}
+
+func appendUnique(slice []string, val string) []string {
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+func stripTrailingSuperscripts(s string) string {
+	return strings.TrimRight(s, "⁰¹²³⁴⁵⁶⁷⁸⁹")
+}
+
+// resolveAncestorID resolves an Eldamo derivs token (either an exact page ID or a
+// word/root form such as "SAY", "indō", or "-ssē/-ssā") to the best-matching
+// canonical ancestor page ID.
+func resolveAncestorID(
+	child *FlatWord,
+	token string,
+	words map[string]*FlatWord,
+	byWord map[string][]*FlatWord,
+	byWordLower map[string][]*FlatWord,
+) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	if _, ok := words[token]; ok && token != child.ID {
+		return token
+	}
+
+	candidates := byWord[token]
+	if len(candidates) == 0 {
+		if stripped := stripTrailingSuperscripts(token); stripped != token {
+			candidates = byWord[stripped]
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = byWordLower[strings.ToLower(token)]
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+
+	var best *FlatWord
+	bestScore := -1000
+	for _, c := range candidates {
+		if c.ID == child.ID {
+			continue
+		}
+		score := ancestorCandidateScore(child, c)
+		if best == nil || score > bestScore || (score == bestScore && c.ID < best.ID) {
+			best = c
+			bestScore = score
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
+}
+
+// ancestorCandidateScore ranks candidate ancestor entries by linguistic/era
+// compatibility with the child word so ambiguous root forms (e.g. pad vs p)
+// resolve cleanly and deterministically.
+func ancestorCandidateScore(child, cand *FlatWord) int {
+	score := 0
+	switch cand.Speech {
+	case "root":
+		score += 15
+	case child.Speech:
+		score += 5
+	}
+
+	cLang := strings.ToLower(child.Language)
+	aLang := strings.ToLower(cand.Language)
+
+	switch cLang {
+	case "ad":
+		switch aLang {
+		case "pad":
+			score += 50
+		case "p":
+			score += 25
+		case "mp":
+			score += 15
+		}
+	case "mp":
+		switch aLang {
+		case "mp":
+			score += 45
+		case "p":
+			score += 35
+		case "ep":
+			score += 20
+		case "pad":
+			score -= 30
+		}
+	case "ep":
+		switch aLang {
+		case "ep":
+			score += 45
+		case "mp":
+			score += 30
+		case "p":
+			score += 20
+		case "pad":
+			score -= 30
+		}
+	case "p":
+		switch aLang {
+		case "p":
+			score += 50
+		case "mp":
+			score += 30
+		case "np":
+			score += 20
+		case "ep":
+			score += 10
+		case "pad":
+			score -= 30
+		}
+	default:
+		// Modern / historical Elvish languages (q, mq, nq, eq, aq, s, ns, os, n, on, etc.)
+		switch aLang {
+		case "p":
+			score += 50
+		case "mp":
+			score += 38
+		case "np":
+			score += 30
+		case "ep":
+			score += 22
+		case "aq":
+			if cLang == "q" || cLang == "mq" || cLang == "nq" || cLang == "eq" {
+				score += 45
+			} else {
+				score += 10
+			}
+		case "os", "on":
+			if cLang == "s" || cLang == "ns" || cLang == "n" || cLang == "en" {
+				score += 45
+			} else {
+				score += 10
+			}
+		case "q", "s", "n", "mq", "t":
+			score += 15
+		case "pad", "ad":
+			score -= 30
+		}
+	}
+
+	return score
 }
 
 // SearchPrefix retrieves words whose spellings begin with the prefix, filtered optional constraints
