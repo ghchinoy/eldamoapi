@@ -133,7 +133,16 @@ func getFirebaseAuthClient() (*auth.Client, error) {
 	return app.Auth(context.Background())
 }
 
+func isStdoutTTY() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
 func main() {
+	tokenCmd.Flags().BoolVar(&tokenRaw, "raw", false, "Print only the raw JWT (automatic when stdout is not a TTY)")
 	requestsCmd.AddCommand(requestsListCmd, requestsApproveCmd)
 	rootCmd.AddCommand(listCmd, addCmd, preRegisterCmd, grantCmd, revokeScopeCmd, grantAllCmd, tokenCmd, requestsCmd, revokeCmd, deactivateCmd)
 	if err := rootCmd.Execute(); err != nil {
@@ -637,6 +646,8 @@ var grantAllCmd = &cobra.Command{
 	},
 }
 
+var tokenRaw bool
+
 var tokenCmd = &cobra.Command{
 	Use:   "token <uid>",
 	Short: "Generate a JWT for testing",
@@ -646,6 +657,11 @@ var tokenCmd = &cobra.Command{
 		token, err := generateToken(uid)
 		if err != nil {
 			log.Fatal(err)
+		}
+
+		if tokenRaw || !isStdoutTTY() {
+			fmt.Println(token)
+			return
 		}
 
 		tokenBox := lipgloss.NewStyle().
