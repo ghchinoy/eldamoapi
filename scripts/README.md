@@ -1,41 +1,23 @@
-# Eldamo API
+# Scripts Directory
 
-An API and related tools around Paul Strack's [Eldamo](http://eldamo.org/) lexicon compilation for J. R. R. Tolkien's languages.
+Operational scripts for deploying, verifying, monitoring, and maintaining the **Eldamo MCP & A2A Server**.
 
+## Operational Scripts
 
-## Eldamo
+| Script | Purpose | Usage |
+| :--- | :--- | :--- |
+| **`deploy.sh`** | Builds and deploys the container to Cloud Run (`512Mi`, `GOMEMLIMIT=440MiB`, `TRUSTED_PROXY_HOPS=1`, `CLOUD_TRACE_PROJECT`), ensures the minimal `eldamo-mcp-runner` service account (`roles/datastore.user` + `roles/aiplatform.user`), and configures Firestore TTL policies. Supports `--no-traffic` for staged rollouts. | `./scripts/deploy.sh [--no-traffic]` |
+| **`post-deploy-test.sh`** | Runs post-deployment smoke tests against the live Cloud Run service: RFC 8414 & RFC 9728 discovery, unauthenticated `401` checks on `/mcp` and `/sse`, and an authenticated SSE check using a fresh `cmd/eldamo-admin` token. | `./scripts/post-deploy-test.sh` |
+| **`observability.sh`** | Idempotently provisions the 4 low-cardinality Cloud Logging counter metrics (`eldamo_mcp_tool_calls`, `eldamo_mcp_methods`, `eldamo_oauth_flows`, `eldamo_security_events`) and the 3-row Cloud Monitoring dashboard. See [docs/observability.md](../docs/observability.md). | `./scripts/observability.sh` |
+| **`check-eldamo-upstream.sh`** | Compares the embedded `data/manifest.json` against the latest upstream release/tag on `pfstrack/eldamo` and reports whether a lexicon bundle upgrade is available. Also wired to `make check-eldamo`. | `make check-eldamo` |
+| **`install.sh`** | Downloads and installs the latest prebuilt `eldamoapi` release binary from GitHub Releases to `/usr/local/bin`. | `curl -sL https://raw.githubusercontent.com/ghchinoy/eldamoapi/main/scripts/install.sh \| bash` |
 
-More information can be found on [eldamo.org](http://eldamo.org/).
+---
 
+## Legacy XML Schema Utilities
 
-## Generating Go structs from XSD
+Historical utilities retained from early Eldamo XML schema exploration (not used by the modern Go `xml-to-jsonl` pipeline or server runtime):
 
-To create Go structs from an XSD, use [go-xsd](https://github.com/metaleap/go-xsd)
-
-	go get github.com/metaleap/go-xsd
-	go get github.com/metaleap/go-buildrun
-	xsd-makepkg -uri="127.0.0.1:4909/eldamo.xsd"
-
-Creates in `$GOHOME/src/github.com/metaleap/go-xsd-pkg/127.0.0.1:4909/`
-
-
-## Scripts
-
-Utility scripts for analysis
-
-* `getTools` - downloads required tools for creating dtd, xsd, and html version of schema
-* `generateHtmlFromXml` - generates HTML from XSD using XSL
-
-
-`getTools` - downloads saxon, trang, and xs3p to the `tools` directory
-
-`generateHtmlFromXml` expects a `tools` directory with java/xsl tools and an `eldamo` directory with the `eldamo-data.xml` file. Providing the `s` flag (`generateHtmlFromXml -s`) will download the eldamo-data.xml file
-
-### Tools
-
-The `tools` directory (built by `getTools` script) contains external tools to process the Eldamo XML source.
-
-* [Saxon](http://sourceforge.net/projects/saxon/) - XSLT &amp; XQuery processor and [DTD Generator](http://sourceforge.net/projects/saxon/files/DTDGenerator/)
-* [xs3p](http://sourceforge.net/projects/xs3p/) - Schema document HTML XSLT 
-* [trang](http://www.thaiopensource.com/relaxng/trang-manual.html) - more generic schema converter
-* [Linguistic Library](http://linguisticlibrary.org/) and [Sindarin Library](http://sindarinlibrary.com/) ([forums](http://sindarinlibrary.boards.net/))
+* **`getTools`** — Downloads external Java/XSL schema utilities (`saxon`, `trang`, `xs3p`) into a local `tools/` directory.
+* **`generateHtmlFromXml`** — Generates HTML schema documentation from `eldamo-data.xml` using XSLT (`generateHtmlFromXml -s` downloads the XML file).
+* **`screenshot_getTools_generateHtmlFromXml.png`** — Historical screenshot of the legacy XML utility output.

@@ -20,13 +20,20 @@ The backend evaluates the following variables on startup:
 | `SERVICE_NAME`| Cloud Run deployment name. | Sourced from `.env`; defaults to `eldamo-mcp-server`. |
 | `FIREBASE_PROJECT_ID` | Project ID for Firebase Admin verification. | Matches `GCP_PROJECT`. Defaults to `testingproject-19c4c`. |
 | `FIREBASE_DATABASE` | Targets specific Firestore DB instance. | Sourced from `.env`; defaults to **`mithlond-services`** (NOT `(default)`). |
-| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | Sourced from `.env`; **dynamically generated as a random 32-char hex string** on first deploy if missing. |
+| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | Sourced from `.env`; **dynamically generated as a random 64-char hex string** (`openssl rand -hex 32`) on first deploy if missing. |
+| `PORT` | HTTP listener port. | Defaults to `8080`. |
+| `AUTH_BYPASS` | (Local dev only) Set to `true` to skip JWT verification. | Defaults to unset (`false`). Never enable in production. |
+| `PUBLIC_BASE_URL` | (Optional) Overrides public `scheme://host` in OAuth/A2A discovery documents and `aud` matching. | Derived from request host (`X-Forwarded-Host` honored when `TRUSTED_PROXY_HOPS > 0`). |
+| `TRUSTED_PROXY_HOPS` | Number of trusted reverse-proxy hops for `X-Forwarded-For` / `X-Forwarded-Host` extraction (`mcpkit/netsec` & `authutil`). | Defaults to `0` locally; set to `1` in Cloud Run via `scripts/deploy.sh`. |
+| `CLOUD_TRACE_PROJECT` | GCP project ID for Cloud Logging `logging.googleapis.com/trace` correlation from `X-Cloud-Trace-Context`. | Auto-set to `GCP_PROJECT` in `scripts/deploy.sh`. |
+| `GOMEMLIMIT` | Go runtime soft memory limit to keep GC comfortably below the container cgroup ceiling. | Set to `440MiB` in `scripts/deploy.sh` (with `512Mi` Cloud Run RAM). |
 | `ELVISH_TTS_URL` | (Optional) TTS Synthesizer URL. Production: `https://lhongant.mithlond.com`. Local dev: `http://localhost:8080`. | Set to enable the conditional `render_elvish_audio` MCP tool and A2A audio artifacts. |
 | `GEMINI_TRANSLATE_MODEL` | (Optional) Gemini model for translate and neologism A2A skills. | Skills self-hide when unset. Example: `gemini-3.1-flash-lite`. |
 | `GEMINI_LOCATION` | Vertex AI API location for Gemini skills. **Separate from `GCP_REGION`** (the Cloud Run deploy region). Newer Gemini models (3.x) require `global`; regional endpoints serve older generations. | Defaults to `global`. |
 | `LOCAL_LLM_BASE_URL` | (Optional) Base URL of a local OpenAI-compatible LLM server (llama.cpp's `llama-server`, or mlx-lm's `mlx_lm.server`) for translate/neologism, e.g. `http://localhost:8080`. | **Takes precedence over `GEMINI_TRANSLATE_MODEL` when both are set.** Skills self-hide when neither is set. |
 | `LOCAL_LLM_MODEL` | (Optional) Model identifier sent in each request body. | Defaults to `local-model`. Mostly informational/logging — `llama-server`/`mlx_lm.server` each serve one model per process, so this does not select weights. |
 | `LOCAL_LLM_RUNTIME` | (Optional) Label recorded against usage records to distinguish which local runtime produced a response. | Defaults to `local`. Suggested values: `llama.cpp`, `mlx`. |
+| `LOCAL_LLM_MAX_TOKENS` | (Optional) Max completion tokens requested from local OpenAI-compatible servers. | Defaults to `4096`. |
 
 
 ## 💻 Local Compilation & Development
@@ -61,7 +68,7 @@ The `render_elvish_audio` MCP tool is conditionally enabled. To use it, you must
 2. Start the server:
    ```bash
    export ELVISH_TTS_URL=http://127.0.0.1:8082
-   go run main.go oauth.go user.go
+   go run .
    ```
 The `render_elvish_audio` tool will be automatically detected and available to `opencode`.
 
@@ -144,7 +151,7 @@ Add this to your local workspace `opencode.json` or global `~/.config/opencode/o
   "mcp": {
     "eldamo-local": {
       "type": "remote",
-      "url": "http://127.0.0.1:8080/sse",
+      "url": "http://127.0.0.1:8080/mcp",
       "enabled": true
     }
   }
@@ -158,7 +165,7 @@ Add this to your `claude_desktop_config.json` file:
   "mcpServers": {
     "eldamo-local": {
       "type": "remote",
-      "url": "http://127.0.0.1:8080/sse"
+      "url": "http://127.0.0.1:8080/mcp"
     }
   }
 }
@@ -189,7 +196,7 @@ Add this to your workspace `opencode.json` or global `~/.config/opencode/opencod
   "mcp": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "enabled": true,
       "oauth": {
         "clientId": "https://www.mithlond.com/metadata.json",
@@ -211,7 +218,7 @@ opencode/Antigravity above, no CIMD `clientId` should be required:
   "mcpServers": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse"
+      "url": "https://candir.mithlond.com/mcp"
     }
   }
 }
@@ -241,7 +248,7 @@ opencode/Antigravity above, no CIMD `clientId` should be required:
 }
 ```
 `X-Mcp-Force-Sse: true` is **our own custom, non-standard header**
-(`main.go`'s `McpMultiplexerHandler`), added specifically to route
+(configured via `mcpkit/transport.NewMultiplexer` in `main.go`), added specifically to route
 Antigravity Desktop's long-lived `GET /sse` onto the legacy SSE transport,
 which is unaffected by Cloud Run/GFE response buffering on that transport
 (see bd `eldamo-server-1c7`). No other client needs or should send this
@@ -351,30 +358,34 @@ See the full [Test Plan](test-plan.md) and
 #### Generating dev JWTs (`make token`)
 
 `make token` mints a 1-hour HS256 access token signed with `JWT_SIGNING_KEY`
-(falls back to the dev key). The UID defaults to `dev-user`; override it:
+(falls back to the dev key when unset). Always export `.env` first so child
+processes inherit `JWT_SIGNING_KEY` (plain `source .env` is not sufficient):
 
 ```bash
+set -a; source .env; set +a
 make token              # UID=dev-user
 make token UID=alice    # custom subject
 ```
 
-This token works for **both** `/sse` (MCP) and `/a2a` (A2A) since they share the
-same `oauthMiddleware`.
+This token works for **both** `/mcp` / `/sse` (MCP) and `/a2a` (A2A) since they
+share the same `oauthMiddleware`.
 
 ---
 
 ## 🗄️ Firestore Collections & One-Time Setup
 
-The server uses the **`mithlond-services`** named database (not `(default)`). Three
-collections exist; two require one-time infrastructure setup.
+The server uses the **`mithlond-services`** named database (not `(default)`). Five
+collections exist across auth, DCR, access onboarding, and A2A state.
 
 ### Collection inventory
 
-| Collection | Purpose | Created by | Visible in console? |
+| Collection | Purpose | Created by | TTL / Lifecycle |
 | :--- | :--- | :--- | :--- |
-| `authorized_users` | OAuth user authorization records | `eldamo-admin add/pre-register` | Always (has permanent documents) |
-| `mcp_auth_codes` | 5-minute PKCE authorization codes | OAuth callback handler | Only during an active OAuth flow; disappears when empty |
-| `a2a_tasks` | A2A task state, history, and artifacts | First A2A request after deploy | Only when ≥ 1 document exists (see below) |
+| `authorized_users` | OAuth user authorization records (`active`, `scopes`, `roles`, `token_version`) | `eldamo-admin add/pre-register/requests approve` | Permanent |
+| `mcp_auth_codes` | Transient 5-minute PKCE authorization codes | OAuth callback handler | 5-min TTL on `expires_at`; single-use (deleted on exchange) |
+| `registered_clients` | RFC 7591 Dynamic Client Registration (DCR) client records | `POST /api/oauth/register` | 90-day TTL on `expires_at` |
+| `a2a_tasks` | A2A task state, history, and artifacts | First A2A skill request after deploy | 7-day TTL on `expiresAt` + composite index (`user` ASC, `updatedAt` DESC) |
+| `access_requests` | Pending user onboarding requests submitted from the web portal | `mithlond-web` `/mcp-auth` portal | Reviewed/approved via `eldamo-admin requests` |
 
 ### Why `a2a_tasks` appears lazily
 
@@ -460,6 +471,23 @@ Validate code quality using golangci-lint. Maintain a strict **0 issues** bar be
 golangci-lint run
 ```
 
+### 3. Upstream Eldamo Bundle Checks & Regression Gate
+Check whether `pfstrack/eldamo` has published a newer release than the embedded `data/manifest.json` (`v0.8.14`):
+```bash
+make check-eldamo
+```
+When testing a candidate bundle before committing it, run the version-to-version diff and invariant gate:
+```bash
+ELDAMO_COMPARE_BUNDLE=/path/to/new-eldamo.jsonl.gz go test -v ./index -run TestBundle
+```
+
+### 4. Cloud Observability Provisioning
+Provision or update the Cloud Logging counter metrics and Cloud Monitoring dashboard (idempotent):
+```bash
+./scripts/observability.sh
+```
+See [docs/observability.md](observability.md) for the metric inventory and structured log schema.
+
 
 ## 🚀 Release & Versioning Procedures
 
@@ -471,8 +499,8 @@ We use [GoReleaser](https://goreleaser.com/) to automate the creation of platfor
 #### How to Release
 1.  **Tag the release:**
     ```bash
-    git tag -a v0.2.0 -m "Release v0.2.0"
-    git push origin v0.2.0
+    git tag -a v0.3.0 -m "Release v0.3.0"
+    git push origin v0.3.0
     ```
 2.  The GitHub Action (`.github/workflows/release.yml`) will automatically detect the tag, build the binaries, create a GitHub Release, and upload the artifacts.
 

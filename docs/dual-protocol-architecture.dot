@@ -45,7 +45,7 @@ digraph DualProtocol {
 
     // -------- Single Cloud Run binary --------
     subgraph cluster_server {
-        label="Single Go Binary  (Cloud Run :8080,  net/http ServeMux)";
+        label="Single Go Binary  (Cloud Run :8080, 512Mi, net/http ServeMux + mcpkit v0.1.1)";
         labeljust="l";
         fontcolor="#047857";
         fontsize=11;
@@ -63,19 +63,19 @@ digraph DualProtocol {
             style="filled,dashed";
             fillcolor="#F0F9FF";
 
-            wk_prm [label=".well-known/\noauth-protected-resource\n(RFC 9728 PRM)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
-            wk_oauth [label=".well-known/\noauth-authorization-server\n(RFC 8414)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
+            wk_prm [label=".well-known/\noauth-protected-resource\n(RFC 9728 PRM, /mcp, /sse)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
+            wk_oauth [label=".well-known/\noauth-authorization-server\n(RFC 8414 + CORS)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
             wk_card [label=".well-known/\nagent-card.json", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
             healthz [label="/healthz", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
-            dcr_reg [label="/api/oauth/register\n(RFC 7591 DCR)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
+            dcr_reg [label="/api/oauth/register\n(RFC 7591 DCR,\nIPv6 /64 rate-limited)", shape=note, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
         }
 
         // The shared security gate
-        auth_mw [label="oauthMiddleware\n(HMAC-SHA256 JWT verify,\ntype=access, stateless)", shape=octagon, fillcolor="#FEE2E2", color="#FCA5A5", fontcolor="#991B1B", penwidth=2.0];
+        auth_mw [label="oauthMiddleware + mcpkit/telemetry\n(HS256 JWT, RFC 8707 aud,\n60s revocation cache, trace slog)", shape=octagon, fillcolor="#FEE2E2", color="#FCA5A5", fontcolor="#991B1B", penwidth=2.0];
 
         // Transactional protocol surface
         subgraph cluster_mcp {
-            label="Transactional  (MCP)";
+            label="Transactional  (MCP 2026-07-28)";
             labeljust="l";
             fontcolor="#047857";
             fontsize=10;
@@ -83,8 +83,8 @@ digraph DualProtocol {
             style="filled,dashed";
             fillcolor="#F0FDF4";
 
-            mcp_mux [label="/ and /sse\nMCP Multiplexer\n(SSE + Streamable HTTP)", shape=ellipse, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-            mcp_tools [label="MCP Tools\nenquire_lexicon, get_word_details,\nget_derivations, get_root_anchors,\nrender_elvish_audio", shape=component, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+            mcp_mux [label="/mcp (canonical), /sse, /\nmcpkit/transport.NewMultiplexer\n(Stateless Streamable HTTP)", shape=ellipse, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+            mcp_tools [label="MCP Surface  [gate: lexicon:read]\n6 Tools (incl. get_etymology_graph, TTS)\n4 Prompts · Resources + eldamo://word/{id}\nCompletions · SEP-2549 Cache Hints", shape=component, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
         }
 
         // Interactional protocol surface
@@ -97,18 +97,18 @@ digraph DualProtocol {
             style="filled,dashed";
             fillcolor="#FAF5FF";
 
-            a2a_rpc [label="/a2a\nA2A JSON-RPC Handler\n(message/send, message/stream)", shape=ellipse, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
-            a2a_exec [label="AgentExecutor\n(skills: name-gen, translation,\nneologism; echo today)", shape=component, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
-            a2a_intc [label="CallInterceptor\n(scope gate + User identity)\n[Phase 2]", shape=octagon, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6", style="filled,rounded,dashed"];
+            a2a_rpc [label="/a2a\nA2A JSON-RPC Handler\n(send, stream, get, list, ExtendedCard)", shape=ellipse, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
+            a2a_intc [label="claimsInterceptor\n(agent:invoke + User identity)", shape=octagon, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
+            a2a_exec [label="eldamoAgentExecutor\n(name-generate, translate,\nneologism, echo + per-skill scopes)", shape=component, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
         }
 
         // Shared core
-        index [label="In-Memory Lexicon Index\n(Trie + Inverted + Derivations)\nloaded once from go:embed", shape=cylinder, fillcolor="#FEF3C7", color="#FCD34D", fontcolor="#78350F"];
+        index [label="In-Memory Lexicon Index\n(Trie + Inverted + Etymology Graph)\nEldamo v0.8.14 (22,674 words, go:embed)", shape=cylinder, fillcolor="#FEF3C7", color="#FCD34D", fontcolor="#78350F"];
     }
 
-    // -------- External identity --------
+    // -------- External identity, state & backends --------
     subgraph cluster_idp {
-        label="Identity & State";
+        label="Identity, State & Backends";
         labeljust="l";
         fontcolor="#B45309";
         fontsize=11;
@@ -117,7 +117,8 @@ digraph DualProtocol {
         fillcolor="#FEF3C7";
 
         portal [label="mithlond-web Portal\n(/mcp-auth consent SPA,\nFirebase Auth)", shape=component, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
-        firestore [label="Firestore (mithlond-services)\nauth codes + authorized_users\n+ registered_clients (DCR)", shape=cylinder, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
+        firestore [label="Firestore (mithlond-services)\nauthorized_users · mcp_auth_codes (5m)\nregistered_clients (90d) · a2a_tasks (7d)\naccess_requests", shape=cylinder, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
+        backends [label="Optional Backends\nVertex AI Gemini / Local Gemma\n(llama.cpp, MLX) + Kokoro TTS", shape=component, fillcolor="#FFEDD5", color="#FDBA74", fontcolor="#9A3412"];
     }
 
     // -------- Edges --------
@@ -125,15 +126,15 @@ digraph DualProtocol {
     mcp_client -> wk_prm [label=" 1. PRM discovery", color="#0284C7"];
     wk_prm -> wk_oauth [label=" points to", color="#0284C7", style=dashed];
     spark_client -> wk_prm [label=" 1. PRM discovery", color="#0284C7"];
-    spark_client -> dcr_reg [label=" 2. register\n(DCR)", color="#4C1D95"];
-    dcr_reg -> firestore [label=" persist client", color="#B45309", style=dashed];
+    spark_client -> dcr_reg [label=" 2. register (DCR)", color="#4C1D95"];
+    dcr_reg -> firestore [label=" persist client\n(90d TTL)", color="#B45309", style=dashed];
     a2a_client -> wk_card [label=" discover AgentCard", color="#0284C7"];
 
     // Auth flow
     mcp_client -> portal [label=" 2. login + consent\n(CIMD)", color="#6D28D9", style=dashed];
     spark_client -> portal [label=" 3. login + consent\n(DCR)", color="#4C1D95", style=dashed];
-    portal -> firestore [label=" issue auth code", color="#B45309"];
-    auth_mw -> firestore [label=" token exchange only\n(not during tool calls)", color="#B45309", style=dashed];
+    portal -> firestore [label=" issue auth code\n(5m TTL)", color="#B45309"];
+    auth_mw -> firestore [label=" 60s revocation cache +\ntoken exchange / refresh", color="#B45309", style=dashed];
 
     // Authenticated protocol traffic (both through the same gate)
     mcp_client -> auth_mw [label=" Bearer JWT", color="#991B1B"];
@@ -144,11 +145,13 @@ digraph DualProtocol {
     auth_mw -> a2a_rpc [label=" verified", color="#7C3AED"];
 
     mcp_mux -> mcp_tools;
-    a2a_rpc -> a2a_intc [style=dashed];
-    a2a_intc -> a2a_exec [style=dashed];
-    a2a_rpc -> a2a_exec [label=" dispatch (today)"];
+    a2a_rpc -> a2a_intc;
+    a2a_intc -> a2a_exec [label=" authorized"];
+    a2a_rpc -> firestore [label=" FirestoreTaskStore\n(a2a_tasks, 7d TTL)", color="#B45309", style=dashed];
 
-    // Shared core
+    // Shared core & optional backends
     mcp_tools -> index [label=" read", color="#B45309"];
     a2a_exec -> index [label=" read", color="#B45309"];
+    mcp_tools -> backends [label=" TTS (optional)", style=dashed, color="#9A3412"];
+    a2a_exec -> backends [label=" LLM (translate,\nneologism)", style=dashed, color="#9A3412"];
 }

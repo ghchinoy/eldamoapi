@@ -10,9 +10,9 @@ Here is how to set up your connection in under 2 minutes.
 
 Because the server is secured using modern OAuth 2.1 protocol, any request without a valid bearer token is immediately blocked with `401 Unauthorized`. 
 
-To connect, you need a personal **Access Token**:
-* **From the Admin:** The server administrator can generate a secure Access Token for you.
-* **From the Portal (Coming Soon):** Once the user portal is live at `www.mithlond.com`, you will be able to log in with your Google account and self-issue personal access tokens.
+To connect, you authenticate via OAuth 2.1 or a personal **Access Token**:
+* **From the Mithlond Portal (Recommended for Interactive Clients):** Log in with your Google account through the live consent portal at `https://www.mithlond.com/mcp-auth` via CIMD or Dynamic Client Registration (see OpenCode and Gemini Spark below).
+* **From the Admin (CLI / CI / Static Headers):** The server administrator can generate a scoped Access Token for you via `eldamo-admin`.
 
 Once you have your token string, save it as an environment variable in your terminal/profile:
 ```bash
@@ -29,8 +29,8 @@ Choose your preferred coding assistant below and configure the remote MCP server
 2. Click **+ Add New MCP Server**.
 3. Configure the fields:
    * **Name:** `eldamo-remote`
-   * **Type:** `SSE`
-   * **URL:** `https://candir.mithlond.com/sse`
+   * **Type:** `Streamable HTTP` (or `SSE`)
+   * **URL:** `https://candir.mithlond.com/mcp` *(legacy `/sse` alias is also supported)*
 4. Under **Headers**, click **+ Add Header**:
    * **Key:** `Authorization`
    * **Value:** `Bearer your-personal-jwt-token` *(replace with your actual raw JWT)*
@@ -47,7 +47,7 @@ Append the following `eldamo-remote` block inside your `mcpServers` object:
   "mcpServers": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "headers": {
         "Authorization": "Bearer your-personal-jwt-token"
       }
@@ -67,7 +67,7 @@ Gemini Spark supports **automatic registration** — no token or pre-registratio
    ```
    https://candir.mithlond.com
    ```
-   (The bare domain works; `/sse` also works.)
+   (The bare domain, `/mcp`, and legacy `/sse` all work.)
 3. Click **Next**. Spark will:
    - Discover the server via `/.well-known/oauth-protected-resource` (RFC 9728)
    - Auto-register via `POST /api/oauth/register` (RFC 7591 DCR — "automatic registration")
@@ -92,7 +92,7 @@ Using your manually generated token from the administrator:
   "mcp": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "headers": {
         "Authorization": "Bearer {env:MITHLOND_ACCESS_TOKEN}"
       },
@@ -109,7 +109,7 @@ Let OpenCode handle the browser login flow and token lifecycle automatically:
   "mcp": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "enabled": true,
       "oauth": {
         "clientId": "https://www.mithlond.com/metadata.json",
@@ -120,6 +120,7 @@ Let OpenCode handle the browser login flow and token lifecycle automatically:
   }
 }
 ```
+*(The legacy `/sse` path remains supported as an alias if your existing config uses it.)*
 
 
 ## 3. Troubleshooting Guide
@@ -138,9 +139,10 @@ If your assistant is having issues establishing a connection, check the common t
 ### Issue B: `401 Unauthorized: Invalid token type or claims`
 * **Description:** The client is authenticated but requests are rejected with a 401 error.
 * **The Cause:** The generated token is missing the required claim `"type": "access"`.
-* **The Fix:** Ensure you generate tokens using the modern `eldamo-admin` tool instead of legacy/manual JWT scripts:
+* **The Fix:** Ensure you load `.env` into child processes and generate tokens using `eldamo-admin` instead of legacy/manual JWT scripts:
   ```bash
-  # Generate a valid, typed token
+  # Export JWT_SIGNING_KEY and generate a valid, typed token
+  set -a; source .env; set +a
   make token UID=your-user-uid
   ```
 
@@ -203,42 +205,45 @@ a2acli send "Generate a name for a star in Quenya" \
 
 ### 🧠 Available Skills & Examples
 
-The A2A agent automatically routes natural language queries to specialized skills, or you can invoke a specific skill directly using `--skill <id>`.
+The A2A agent routes requests based on **prompt keywords/prefixes** in the message text (the A2A SDK treats `AgentSkill` entries as discovery metadata, so do not rely on a `--skill` flag with an unprefixed prompt — unprefixed text falls through to `echo`).
 
 #### 1. `name-generate` (Elvish Name Generator)
 Generates authentic Quenya or Sindarin personal, place, or weapon names by compounding historical roots and applying strict phonotactic sound laws:
-* **Example Prompt:** `"name star silver quenya"`
-* **Example Prompt:** `"name grey flame sindarin"`
-* **Direct Skill Invocation:**
+* **Example Prompts:** `"name star silver quenya"`, `"name grey flame sindarin"`
+* **CLI Invocation:**
   ```bash
-  a2acli send "silver star" -u https://candir.mithlond.com --token "$TOKEN" --skill name-generate --wait --output text
+  a2acli send "name silver star quenya" -u https://candir.mithlond.com --token "$TOKEN" --wait --output text
   ```
 * **Required Scope:** `skill:name-generate`
 
 #### 2. `translate` (Elvish Translator)
-Translates English text into Quenya or Sindarin using grounded lexicon retrieval and Vertex AI Gemini:
-* **Example Prompt:** `"translate farewell my friend to quenya"`
-* **Example Prompt:** `"translate to sindarin: the grey havens"`
-* **Direct Skill Invocation:**
+Translates English text into Quenya or Sindarin using grounded lexicon retrieval and an LLM backend (Vertex AI Gemini or local Gemma):
+* **Example Prompts:** `"translate farewell my friend to quenya"`, `"translate to sindarin: the grey havens"`
+* **CLI Invocation:**
   ```bash
-  a2acli send "friend of stars" -u https://candir.mithlond.com --token "$TOKEN" --skill translate --wait --output text
+  a2acli send "translate friend of stars to quenya" -u https://candir.mithlond.com --token "$TOKEN" --wait --output text
   ```
 * **Required Scope:** `skill:translate`
 
 #### 3. `neologism` (Elvish Neologism Builder)
-Constructs new Elvish vocabulary for modern concepts following historical Sound Laws:
-* **Example Prompt:** `"neologism hover-board quenya"`
-* **Example Prompt:** `"coin a word for artificial intelligence sindarin"`
-* **Direct Skill Invocation:**
+Constructs new Elvish vocabulary for modern concepts following historical Sound Laws (returns two artifacts: Practical Path and Poetic Path):
+* **Example Prompts:** `"neologism hover-board quenya"`, `"coin a word for artificial intelligence sindarin"`
+* **CLI Invocation:**
   ```bash
-  a2acli send "chaos" -u https://candir.mithlond.com --token "$TOKEN" --skill neologism --wait --output text
+  a2acli send "neologism chaos quenya" -u https://candir.mithlond.com --token "$TOKEN" --wait --output text
   ```
 * **Required Scope:** `skill:neologism`
 
 #### 4. `echo` (Diagnostic Echo)
 Echoes the input back to verify transport and authentication without calling linguistic backends:
-* **Example Prompt:** `"hello"` or `"Namarie"`
+* **Example Prompts:** `"hello"` or `"Namarie"`
 * **Required Scope:** `agent:invoke`
+
+---
+
+### 🗺️ Etymology Graph Visualization (`get_etymology_graph`)
+
+On the MCP surface, you can also ask your AI client to trace multi-hop etymology across roots, cognates, and descendants using the **`get_etymology_graph`** tool (and the paired **`etymology-diagram`** prompt/skill, which renders publication-grade Graphviz diagrams using the bundled Mithlond theme).
 
 ---
 
@@ -257,7 +262,7 @@ When running inside an MCP-enabled environment (or when TTS is configured), you 
 
 ### 🔍 Client Transport Nuances & Tips
 
-* **Stateless Streamable HTTP:** The server operates in stateless mode on `/sse` and `/`. If you restart your MCP client (such as Antigravity or opencode), your client will reconnect seamlessly without `404 session not found` errors.
+* **Stateless Streamable HTTP:** The server operates in stateless mode on `/mcp` (canonical), `/sse` (legacy alias), and `/` (exact root). If you restart your MCP client (such as Antigravity or opencode), your client will reconnect seamlessly without `404 session not found` errors.
 * **Antigravity Desktop:** Antigravity Desktop sends an `X-Mcp-Force-Sse` header for long-lived streams. The server multiplexer routes this to the SSE handler while serving tool calls statelessly.
 * **Standalone SSE Stream Notice:** Some clients (like Antigravity CLI) may briefly log a cosmetic notice regarding standalone SSE streams. Tool calls (including audio rendering) are unaffected and complete over Streamable HTTP.
 

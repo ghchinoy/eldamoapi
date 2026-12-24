@@ -297,7 +297,7 @@ var allScopes = map[string]string{
 	"skill:neologism":     "Use the Elvish neologism-builder skill",
 }
 
-const agentCardVersion = "0.2.0"
+const agentCardVersion = eldamoServerVersion
 
 // buildAgentCard constructs the public AgentCard for the given absolute base URL
 // (e.g. "https://host"). The JSON-RPC interface URL and the OAuth token endpoint

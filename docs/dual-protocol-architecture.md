@@ -6,8 +6,8 @@ in-memory lexicon index:
 
 | Protocol | Nature | Surface | Who calls it |
 | :--- | :--- | :--- | :--- |
-| **MCP** (Model Context Protocol) | **Transactional** — stateless request/response tool calls | `/sse` (SSE + Streamable HTTP multiplexer) | An LLM that wants raw lexicon *tools* (search, lookups, derivations, TTS) |
-| **A2A** (Agent2Agent) | **Interactional** — agentic *skills*, optionally streaming/long-running | `/a2a` (JSON-RPC) | Another agent that wants the Eldamo agent to *do a task* (generate a name, translate a phrase) |
+| **MCP** (Model Context Protocol) | **Transactional** — stateless request/response tool calls, prompts, resources, completions | `/mcp` (canonical Streamable HTTP), `/sse` (legacy alias), `/` (root alias) | An LLM that wants raw lexicon *tools* (search, lookups, derivations, etymology graphs, TTS) |
+| **A2A** (Agent2Agent) | **Interactional** — agentic *skills*, optionally streaming/long-running | `/a2a` (JSON-RPC) | Another agent that wants the Eldamo agent to *do a task* (generate a name, translate a phrase, coin a neologism) |
 
 The mental model: **MCP exposes tools; A2A exposes an agent that uses those
 tools.** Both read the same lexicon; both are gated by the same JWT verifier.
@@ -15,9 +15,10 @@ tools.** Both read the same lexicon; both are gated by the same JWT verifier.
 ![Dual-protocol architecture](dual-protocol-architecture.webp)
 
 > Source: [`dual-protocol-architecture.dot`](dual-protocol-architecture.dot) ·
-> regenerate with the [diagram workflow](#regenerating-diagrams).
-> For the OAuth 2.1 / CIMD / Firestore flow in depth, see
-> [`architecture.md`](architecture.md).
+> regenerate with the [diagram workflow](#6-regenerating-diagrams).
+> For the OAuth 2.1 / CIMD / DCR / Firestore flow in depth, see
+> [`architecture.md`](architecture.md). For structured telemetry and dashboards,
+> see [`observability.md`](observability.md).
 
 ---
 
@@ -49,18 +50,21 @@ tools.** Both read the same lexicon; both are gated by the same JWT verifier.
 | Concern | File / symbol |
 | :--- | :--- |
 | Server bootstrap, mux, routes | `main.go` → `main()` |
-| MCP server + tool registration | `main.go` (`mcp.NewServer`, `mcp.AddTool`) |
-| MCP transport multiplexer | `main.go` → `McpMultiplexerHandler` (SSE + Streamable HTTP) |
+| MCP server, 6 tools, 4 prompts, resources, completions | `main.go` (`mcp.NewServer`, `mcp.AddTool`, `AddPrompt`, `AddResource`, `AddResourceTemplate`) |
+| MCP transport multiplexer | `main.go` → `mcpkit/transport.NewMultiplexer` (Streamable HTTP + SSE fallback) |
 | RFC 9728 Protected Resource Metadata | `main.go` → `handleProtectedResourceMetadata` |
 | RFC 8414 Authorization Server Metadata | `main.go` → `handleOAuthDiscovery` |
-| A2A echo executor | `a2a.go` → `echoAgentExecutor` |
-| A2A AgentCard builder | `a2a.go` → `buildAgentCard`, `handleAgentCard` |
-| A2A JSON-RPC handler | `a2a.go` → `newA2AHandler` (`a2asrv.NewJSONRPCHandler`) |
-| Shared security gate | `oauth.go` → `oauthMiddleware` |
+| A2A executor & skill routing | `a2a.go` → `eldamoAgentExecutor`, `claimsInterceptor` |
+| A2A AgentCard & Extended Card | `a2a.go` → `buildAgentCard`, `buildExtendedAgentCard`, `handleAgentCard` |
+| A2A JSON-RPC handler & task store | `a2a.go` → `newA2AHandler`, `taskstore_firestore.go` → `FirestoreTaskStore` |
+| Linguistic skill implementations & usage | `internal/skills/` (`name_generate.go`, `translate.go`, `neologism.go`, `usage.go`), `skill_embed.go` |
+| Local OpenAI-compatible LLM backend | `llm_local.go` (llama.cpp / `mlx_lm.server` streaming client) |
+| Shared security gate & revocation cache | `oauth.go` → `oauthMiddleware`, `user.go` → `validateUserRevocation` |
 | Client identity resolution (CIMD + DCR) | `oauth.go` → `resolveClient`, `FetchAndValidateCIMD`, `getRegisteredClient` |
 | RFC 7591 Dynamic Client Registration | `oauth.go` → `handleClientRegistration` |
 | OAuth token exchange / callback | `oauth.go` → `handleTokenExchange`, `handleAuthCallback` |
-| Lexicon index (shared core) | `index/index.go` → `index.Index` |
+| Security, rate limit, & telemetry kit | `github.com/ghchinoy/mcpkit` (`transport`, `netsec`, `telemetry`, `authutil`) |
+| Lexicon index, etymology graph & bundle diff | `index/` (`index.go`, `etymology.go`, `diff.go`), `data/manifest.json` |
 | Admin / token CLI | `cmd/eldamo-admin` |
 
 ### Routes
@@ -68,16 +72,17 @@ tools.** Both read the same lexicon; both are gated by the same JWT verifier.
 | Path | Auth | Purpose |
 | :--- | :--- | :--- |
 | `GET /healthz` | none | Liveness probe |
-| `GET /.well-known/oauth-authorization-server` | none | RFC 8414 — OAuth authorization server metadata |
-| `GET /.well-known/oauth-protected-resource` | none | RFC 9728 — Protected Resource Metadata (bare) |
-| `GET /.well-known/oauth-protected-resource/*` | none | RFC 9728 — path-suffixed variants (e.g. `/sse`, `/a2a`) |
-| `GET /.well-known/agent-card.json` | none | A2A AgentCard discovery |
-| `POST /api/oauth/register` | none | RFC 7591 DCR — register a public client, receive `client_id` |
-| `POST /api/oauth/authorize-callback` | Firebase ID token | Consent-SPA callback → issues auth code |
-| `POST /api/oauth/token` | PKCE / refresh | Token exchange |
-| `* /` (exact root) | Bearer JWT | **MCP** — convenience alias for base-URL probes |
-| `* /sse` | Bearer JWT | **MCP** (transactional) — SSE + Streamable HTTP multiplexed |
-| `* /a2a`, `/a2a/` | Bearer JWT | **A2A** (interactional) |
+| `GET / OPTIONS /.well-known/oauth-authorization-server` | none | RFC 8414 — OAuth authorization server metadata (+ CORS) |
+| `GET / OPTIONS /.well-known/oauth-protected-resource` | none | RFC 9728 — Protected Resource Metadata (bare, + CORS) |
+| `GET / OPTIONS /.well-known/oauth-protected-resource/*` | none | RFC 9728 — path-suffixed variants (e.g. `/mcp`, `/sse`, `/a2a`) |
+| `GET / OPTIONS /.well-known/agent-card.json` | none | A2A AgentCard discovery (+ CORS) |
+| `POST / OPTIONS /api/oauth/register` | none (rate-limited) | RFC 7591 DCR — register a public client, receive `client_id` |
+| `POST /api/oauth/authorize-callback` | Firebase ID token | Consent-SPA callback → issues 5-min auth code |
+| `POST /api/oauth/token` | PKCE / refresh | Token exchange (issues access + refresh JWTs) |
+| `* /mcp` | Bearer JWT | **MCP** (transactional, canonical Streamable HTTP endpoint) |
+| `* /sse` | Bearer JWT | **MCP** (legacy alias — SSE + Streamable HTTP multiplexed) |
+| `* /` (exact root `/{$}`) | Bearer JWT | **MCP** — convenience alias for base-URL probes |
+| `* /a2a`, `/a2a/` | Bearer JWT | **A2A** (interactional JSON-RPC + SSE streaming) |
 
 ---
 
@@ -87,37 +92,42 @@ A2A reuses the MCP security stack rather than introducing a parallel one.
 
 ### 3.1 Shared verifier
 
-`oauthMiddleware` (`oauth.go`) wraps **both** `/sse` and `/a2a`. It:
+`oauthMiddleware` (`oauth.go`) wraps **both** MCP (`/mcp`, `/sse`, `/`) and A2A (`/a2a`). It:
 
 - accepts `AUTH_BYPASS=true` for local dev;
 - extracts the token from `Authorization: Bearer …` (A2A clients map
   `ServiceParams["authorization"]` → this header) with a `?token=` query
   fallback for SSE;
-- validates the HMAC-SHA256 signature locally (no DB lookup) and requires
-  `type == "access"`.
+- validates the HMAC-SHA256 signature, expiration, `type == "access"`, and
+  RFC 8707 `aud` locally, then checks user `active` status and `token_version`
+  via a bounded 60-second in-memory Firestore revocation cache (`validateUserRevocation`);
+- stashes verified claims (`sub`, `client_id`, `scopes`) and `baseURL` into
+  the request `context` for downstream scope gating and `mcpkit/telemetry`.
 
 This means a single JWT issued by the OAuth flow — or by
 `eldamo-admin token <uid>` / `make token` — works for **both** protocols.
 
 ### 3.2 AgentCard advertises the requirement
 
-The A2A AgentCard (`buildAgentCard`) is the discovery contract. Today it
-declares the JSON-RPC interface and skills. **Phase 4** adds an
-`OAuth2SecurityScheme` (authorizationCode + PKCE) pointing at the existing
-`https://www.mithlond.com/mcp-auth` authorize endpoint and `/api/oauth/token`,
-so spec-compliant A2A clients can discover and satisfy the auth requirement.
+The A2A AgentCard (`buildAgentCard`) and authenticated Extended AgentCard
+(`buildExtendedAgentCard`) declare the JSON-RPC interface, skills, and an
+`OAuth2SecurityScheme` (`mithlond-oauth`, authorizationCode + PKCE) pointing at
+`https://www.mithlond.com/mcp-auth` and `/api/oauth/token`, so spec-compliant
+A2A clients discover and satisfy the auth requirement automatically.
 
-### 3.3 Per-skill scope gating (Phase 2)
+### 3.3 Per-skill scope gating
 
-The existing `gate()` / `authorizeScopes` helpers and the scope vocabulary
-(`lexicon:read`, `audio:generate`) extend naturally to A2A. The plan:
+The `gate()` / `authorizeScopes` helpers and the scope vocabulary
+(`lexicon:read`, `agent:invoke`, `skill:name-generate`, `skill:translate`,
+`skill:neologism`, `audio:generate`) govern both protocols:
 
 1. `oauthMiddleware` stashes the validated `jwt.MapClaims` into the request
-   `context` (benefits MCP `gate()` too).
-2. The A2A transport already threads the request context into
-   `ExecutorContext`, and an `a2asrv.CallInterceptor` (registered via
-   `WithCallInterceptors`) reads those claims to populate `a2asrv.User` and
-   reject calls lacking the required scope (e.g. `skill:name-generate`).
+   `context` (used by MCP `gate("lexicon:read")` and telemetry).
+2. `claimsInterceptor` (an `a2asrv.CallInterceptor` registered via
+   `WithCallInterceptors`) reads those claims, populates `a2asrv.User`, and
+   enforces the coarse `agent:invoke` scope before any skill executes.
+3. `eldamoAgentExecutor` checks per-skill scopes (`skill:name-generate`,
+   `skill:translate`, `skill:neologism`) before invoking each skill.
 
 ### 3.4 Client auth ergonomics
 
@@ -146,14 +156,15 @@ converge on the same `authorization_code + PKCE` core and produce the same JWT.
 
 The single interface an implementer satisfies is `a2asrv.AgentExecutor`
 (`Execute` / `Cancel`), using Go 1.23+ iterators (`iter.Seq2[a2a.Event, error]`)
-to *yield* events. The SDK consumes them, persists task state, and streams to the
-client. Phase 1 ships `echoAgentExecutor`, which echoes the inbound message text.
+to *yield* events. `eldamoAgentExecutor` (`a2a.go`) routes inbound prompts by
+keyword/prefix to `name-generate`, `neologism`, or `translate`, falling back to
+the stateless `echo` diagnostic reply when no skill keyword matches.
 
 ### 4.2 Skills
 
 A2A `AgentSkill`s are **declarative metadata** advertised in the AgentCard; the
-SDK does not dispatch by skill — routing is the executor's job. The three
-existing repo skills map directly onto A2A skills:
+SDK does not dispatch by skill — routing is the executor's job. Three Go skill
+executors map directly onto A2A skills:
 
 | Go skill executor (`internal/skills/`) | A2A skill ID | Execution model |
 | :--- | :--- | :--- |
@@ -161,28 +172,27 @@ existing repo skills map directly onto A2A skills:
 | `internal/skills/neologism.go` | `neologism` | LLM-backed (streaming, two artifacts: Practical + Poetic Path) |
 | `internal/skills/translate.go` | `translate` | LLM-backed (streaming) |
 
-All three skills self-hide on the AgentCard when no LLM backend is configured
-(`neologism` and `translate`), or are always visible (`name-generate`).
+`neologism` and `translate` self-hide on the public AgentCard when no LLM
+backend is configured, while `name-generate` and `echo` are always visible.
 LLM backend is selected at startup via env vars — see
 [DEVELOPMENT.md](DEVELOPMENT.md) for the precedence rules (`LOCAL_LLM_BASE_URL`
-takes priority over `GEMINI_TRANSLATE_MODEL`). A fourth skill, `echo`
-(diagnostic fallback), is always present.
+takes priority over `GEMINI_TRANSLATE_MODEL`).
 
 ### 4.3 Transport choice: JSON-RPC
 
 `/a2a` uses `a2asrv.NewJSONRPCHandler` — a single POST endpoint that namespaces
-cleanly under a path prefix and uses SSE for streaming methods (the existing
-`sseLoggingMiddleware` already sets `X-Accel-Buffering: no` to defeat Cloud
-Run/GFE buffering). REST was avoided because its internal `/v1/...` routes want a
-root mount; gRPC was avoided because it needs a separate listener and cannot
-serve the well-known card.
+cleanly under a path prefix and uses SSE for streaming methods (`X-Accel-Buffering: no`
+defeats Cloud Run/GFE buffering). REST was avoided because its internal
+`/v1/...` routes want a root mount; gRPC was avoided because it needs a
+separate listener and cannot serve the well-known card.
 
 ### 4.4 Task store
 
-The default in-memory task store is fine for a single instance. Because Cloud Run
-autoscales, resumable/long-running tasks need a shared store; a **Firestore-backed
-`taskstore`** (reusing the existing `mithlond-services` database) is the
-production path (Phase 5).
+In production (when `firestoreClient != nil`), `/a2a` uses the **Firestore-backed
+`FirestoreTaskStore`** (`taskstore_firestore.go`, `a2a_tasks` collection in
+`mithlond-services`, 7-day TTL on `expiresAt`, optimistic concurrency control,
+and per-user `List` isolation). When running locally without Firestore
+credentials (`AUTH_BYPASS=true`), it falls back to the SDK's in-memory store.
 
 ---
 

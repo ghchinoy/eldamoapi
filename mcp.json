@@ -3,7 +3,7 @@
   "mcpServers": {
     "eldamo-lexicon": {
       "type": "streamable-http",
-      "url": "https://candir.mithlond.com/sse"
+      "url": "https://candir.mithlond.com/mcp"
     }
   }
 }

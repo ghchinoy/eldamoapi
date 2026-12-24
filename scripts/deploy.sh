@@ -196,7 +196,7 @@ echo "========================================="
 echo " Deployment Complete! "
 echo "========================================="
 echo "Custom domain:  https://candir.mithlond.com"
-echo "MCP endpoint:   https://candir.mithlond.com/sse"
+echo "MCP endpoint:   https://candir.mithlond.com/mcp (legacy alias: /sse)"
 echo "A2A endpoint:   https://candir.mithlond.com/a2a"
 echo "AgentCard:      https://candir.mithlond.com/.well-known/agent-card.json"
 _RAW_URL=$(gcloud run services describe "$SERVICE_NAME" --region "$GCP_REGION" \

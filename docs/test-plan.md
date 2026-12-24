@@ -11,7 +11,7 @@ suite (`make test`) and the **manual / integration** procedures for each phase.
 
 ```bash
 brew install graphviz webp          # diagrams (optional)
-go version                          # >= 1.25.5
+go version                          # >= 1.27.5
 golangci-lint --version             # project linter
 ```
 
@@ -37,37 +37,37 @@ TOKEN=$(make token)          # default UID=dev-user; override: make token UID=al
 
 | Area | File(s) | What it covers |
 | :--- | :--- | :--- |
-| Index build & search | `index/index_test.go` | Trie prefix, inverted keyword, derivations, root anchors |
-| MCP tool handlers | `main_test.go`, `search_test.go` | Tool behaviour, filters, dedup, caps |
-| MCP transport root mount | `main_test.go` → `TestRootPathMountedForBaseURLProbes` | POST/HEAD/GET `/` return 401 (not 404); unknown paths still 404 |
-| RFC 8414 auth-server metadata | `main_test.go` → `TestOAuthDiscovery` | GET returns JSON with `registration_endpoint` + `client_id_metadata_document_supported`; POST rejected |
-| RFC 9728 protected resource metadata | `main_test.go` → `TestProtectedResourceMetadata` | Bare path, `/sse` suffix, OPTIONS CORS, POST rejected |
-| RFC 9728 WWW-Authenticate pointer | `main_test.go` → `TestUnauthorizedChallengePointsToPRM` | 401 on `/sse` carries `resource_metadata` URL |
-| RFC 7591 DCR — validation | `oauth_dcr_test.go` → `TestBuildClientRegistration` | Valid public client, missing redirect_uris, non-loopback http, too many URIs, confidential method rejected |
-| RFC 7591 DCR — HTTP handler | `oauth_dcr_test.go` → `TestHandleClientRegistration` | 201 + no `client_secret`, 400 on bad input, 405 on non-POST |
-| Client identity dispatch | `oauth_dcr_test.go` → `TestClientIDDispatch` | URL → CIMD path, opaque → DCR store; store-unavailable error surfaces correctly |
-| OAuth / CIMD / SSRF / middleware | `main_test.go` | JWT verify, CIMD parsing, SSRF dialer, redirect matching |
-| A2A handler + AgentCard | `a2a_test.go` | Card HTTP surface, OAuth2 schemes, auth matrix (401/403/200), executor routing, scope rejection |
-| Compounding & parsing | `a2a_test.go` | `joinRoots` (vowel elision, consonant assimilation), `parseNameRequest`, `isNameRequest`, `isUsableWord` |
-| Translate skill | `a2a_test.go` | `isTranslateRequest`, `parseTranslateRequest`, `conceptsFromText`, `TranslateEnabled` |
-| Taskstore — in-memory isolation | `taskstore_test.go` | Proves tasks disappear across separate `InMemory` instances (regression baseline) |
-| Taskstore — Firestore roundtrip | `taskstore_test.go` | Cross-instance persistence, OCC stale-reject. **Skipped when `FIREBASE_PROJECT_ID` unset** |
-| Taskstore — per-user isolation | `taskstore_test.go` | `List` returns only the requesting user's tasks. **Skipped when `FIREBASE_PROJECT_ID` unset** |
+| Index build & search | `index/index_test.go`, `search_test.go` | Trie prefix, inverted keyword, derivations, root anchors, language/speech filters |
+| Etymology graph traversal | `index/etymology_test.go` | Bounded multi-hop BFS (`maxNodes` on seeds + expansion), edge deduplication, anchor inclusion |
+| Bundle version diff & invariants | `index/bundle_test.go` | Embedded `data/manifest.json` integrity, golden word/anchor invariants, `ELDAMO_COMPARE_BUNDLE` cross-version regression gate |
+| MCP surface & transport | `main_test.go` | Tool handlers, prompts, resources & `eldamo://word/{id}` template, completions, SEP-2549 cacheability, `/mcp`, `/sse`, `/` root probes, `X-Mcp-Force-Sse` GET-only scoping, MCP `2026-07-28` protocol headers |
+| RFC 8414 & RFC 9728 discovery | `main_test.go` | Auth-server metadata (+ `OPTIONS` CORS), bare & path-suffixed PRM (`/mcp`, `/sse`, `/a2a`), 401 `WWW-Authenticate` `resource_metadata` pointer |
+| OAuth / CIMD / SSRF / revocation | `oauth_test.go`, `main_test.go` | JWT verify, RFC 8707 `aud` validation, CIMD fetch & 64 KiB cap, `mcpkit/netsec` SSRF blocking, RFC 8252 loopback redirect matching, refresh-token revocation, redacted invalid-token logs |
+| RFC 7591 DCR & rate limiting | `oauth_dcr_test.go` | Public client validation, HTTP handler (`201`/`400`/`405`/`429`), 90-day `expires_at` TTL, URL vs opaque `client_id` dispatch |
+| A2A handler, AgentCard & proxy trust | `a2a_test.go` | Card HTTP surface, OAuth2 schemes, `TRUSTED_PROXY_HOPS` `X-Forwarded-Host` handling, auth matrix (401/403/200), executor routing, scope rejection |
+| Linguistic skills & LLM usage | `internal/skills/skills_test.go`, `internal/skills/usage_test.go` | Compounding rules (`JoinRoots`, `AppendSuffix`), `name-generate`, `translate`, `neologism` request parsing & two-path splitting, token/cost usage records |
+| Local OpenAI-compatible LLM | `llm_local_test.go` | SSE streaming parser, `LOCAL_LLM_MODEL`/`LOCAL_LLM_MAX_TOKENS`, reasoning delta handling, error propagation |
+| Agent Plugin v1.0.0 manifests | `plugin_manifest_test.go` | Closed-schema validation for `plugin.json`, `mcp.json`, all 4 `skills/*/SKILL.md` frontmatters, and embedded skill markdown |
+| Taskstore — in-memory & Firestore | `taskstore_test.go` | In-memory isolation baseline; Firestore cross-instance persistence, OCC stale-reject, per-user `List` isolation (**skipped when `FIREBASE_PROJECT_ID` unset**) |
 
 **Run without Firebase credentials (unit tests only):**
 ```bash
-go test ./...
+go test -race ./...
 ```
 
 **Run with Firebase credentials (includes Firestore integration tests):**
 ```bash
 set -a; source .env; set +a
-go test ./...
+go test -race ./...
 # TestTaskstoreFirestore* tests will run and hit the real mithlond-services DB
 ```
 
+**Run the Eldamo bundle upgrade diff gate (when upgrading `data/eldamo.jsonl.gz`):**
+```bash
+ELDAMO_COMPARE_BUNDLE=/path/to/candidate-eldamo.jsonl.gz go test -v ./index -run TestBundle
+```
+
 ### Known test gaps (tracked in `bd`)
-- Neologism skill unit tests (`isNeologismRequest`, `parseNeologismRequest`, `splitNeologismPaths`)
 - Full cursor-based pagination for `FirestoreTaskStore.List`
 
 ---
@@ -101,7 +101,7 @@ curl -s http://127.0.0.1:8099/.well-known/agent-card.json | jq '{version, skills
 **Expect:**
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.3.0",
   "skills": ["name-generate", "neologism", "translate", "echo"],
   "securitySchemes": ["mithlond-oauth"]
 }
@@ -117,7 +117,7 @@ curl -s https://candir.mithlond.com/.well-known/agent-card.json | jq '.supported
 Via `a2acli`:
 ```bash
 a2acli discover --service-url http://127.0.0.1:8099
-# Expect: version 0.4.0, all four skills, Security: mithlond-oauth
+# Expect: version 0.3.0, all four skills, Security: mithlond-oauth
 ```
 
 ---
@@ -328,12 +328,18 @@ curl -s http://127.0.0.1:8099/.well-known/oauth-authorization-server | jq '{regi
 curl -s -H "Host: candir.mithlond.com" http://127.0.0.1:8099/.well-known/oauth-protected-resource | jq '{resource, authorization_servers}'
 # -> { "resource": "https://candir.mithlond.com", "authorization_servers": ["https://candir.mithlond.com"] }
 
-# RFC 9728 — path-suffixed variant (what Spark probes first)
+# RFC 9728 — path-suffixed variants (/mcp canonical, /sse legacy)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8099/.well-known/oauth-protected-resource/mcp
+# -> 200
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8099/.well-known/oauth-protected-resource/sse
 # -> 200
 
+# RFC 8414 CORS preflight
+curl -s -o /dev/null -w "%{http_code}\n" -X OPTIONS http://127.0.0.1:8099/.well-known/oauth-authorization-server
+# -> 204
+
 # 401 challenge carries the resource_metadata pointer
-curl -s -i http://127.0.0.1:8099/sse 2>&1 | grep -i "www-authenticate"
+curl -s -i -X POST http://127.0.0.1:8099/mcp -d '{}' 2>&1 | grep -i "www-authenticate"
 # -> Www-Authenticate: Bearer realm="Mithlond", ..., resource_metadata="https://candir.mithlond.com/.well-known/oauth-protected-resource"
 
 # RFC 7591 DCR — register a public client
@@ -372,12 +378,27 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8099/favicon.ico
 ### 2.8 MCP regression (no breakage)
 
 ```bash
+# Canonical /mcp and legacy /sse both enforce Bearer auth
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8099/mcp -d '{}'
+# -> 401
 curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8099/sse -d '{}'
-# -> 401  (MCP gate still active)
+# -> 401
+
+# Authenticated stateless MCP tools/list over Streamable HTTP (MCP 2026-07-28)
+set -a; source .env; set +a && TOKEN=$(make token)
+curl -s -X POST http://127.0.0.1:8099/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: tools/list" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+# -> includes enquire_lexicon, get_word_details, get_derivations, get_root_anchors, get_etymology_graph (+ render_elvish_audio when ELVISH_TTS_URL set)
 ```
 
-MCP tools are also exercised by `make test` and by any MCP client (opencode /
-Claude Desktop) per the README configuration.
+MCP tools (including `get_etymology_graph`, prompts, resources, and completions)
+are also exercised by `make test` and by any MCP client (opencode / Claude
+Desktop) per the README configuration.
 
 ---
 
@@ -574,17 +595,19 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 - [ ] `set -a; source .env; set +a && go test ./...` (includes Firestore taskstore tests)
 - [ ] `golangci-lint run ./...` → `0 issues.`
 - [ ] `/.well-known/oauth-protected-resource` returns 200 with `authorization_servers`
-- [ ] `/.well-known/oauth-protected-resource/sse` returns 200 (path-suffix variant)
+- [ ] `/.well-known/oauth-protected-resource/mcp` and `/sse` return 200 (path-suffix variants)
+- [ ] `OPTIONS /.well-known/oauth-authorization-server` returns 204 with CORS headers
 - [ ] `/.well-known/oauth-authorization-server` includes `registration_endpoint`
-- [ ] `401` on `/sse` (no token) carries `WWW-Authenticate: Bearer … resource_metadata=…`
-- [ ] `POST /api/oauth/register` with `redirect_uris` returns 201 with `client_id`, no `client_secret`
+- [ ] `401` on `/mcp` and `/sse` (no token) carries `WWW-Authenticate: Bearer … resource_metadata=…`
+- [ ] `POST /api/oauth/register` with `redirect_uris` returns 201 with `client_id`, no `client_secret`, and enforces rate limiting (`429`) under burst abuse
 - [ ] `POST /` (base-URL probe) returns 401, not 404
 - [ ] `GET /favicon.ico` (unknown path) still returns 404
 - [ ] `a2acli conformance --service-url https://candir.mithlond.com --token "$(make token)"` → all PASS
 - [ ] `a2acli get <taskID>` after `send --immediate` succeeds (Firestore persistence)
 - [ ] `a2acli list tasks` returns only the requesting user's tasks
-- [ ] `/sse` returns 401 without a token (MCP regression — CIMD clients unaffected)
+- [ ] `/mcp` and `/sse` return 401 without a token (MCP regression — CIMD & DCR clients unaffected)
 - [ ] AgentCard `supportedInterfaces[0].url` contains `candir.mithlond.com` (not `localhost`)
+- [ ] `./scripts/post-deploy-test.sh` passes against the live revision
 
 ### Local-only checks (not part of CI — require local model files / hardware)
 

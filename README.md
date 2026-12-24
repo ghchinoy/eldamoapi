@@ -6,16 +6,16 @@
 
 A high-performance, **dual-protocol agent server** written in Go, providing AI agents with immediate, structured, linguistic access to Paul Strack's [Eldamo](http://eldamo.org/) Tolkien language lexicon compilation. A single binary speaks both:
 
-* **MCP** (Model Context Protocol) — the **transactional** surface: stateless tool calls (search, lookups, derivations, TTS) at `/sse`.
+* **MCP** (Model Context Protocol) — the **transactional** surface: stateless tool calls, prompts, resources, and completions at `/mcp` (canonical Streamable HTTP, with `/sse` and `/` aliases).
 * **A2A** (Agent2Agent) — the **interactional** surface: agentic *skills* (name generation, translation, neologisms) at `/a2a`.
 
-Both protocols are mounted on the same `net/http` mux, gated by the **same OAuth 2.1 JWT layer**, and read the **same in-memory lexicon** loaded once at startup. The mental model: *MCP exposes the tools; A2A exposes the agent that uses them.*
+Both protocols are mounted on the same `net/http` mux, gated by the **same OAuth 2.1 JWT layer**, hardened by [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) (`v0.1.1`), and read the **same in-memory lexicon** (`pfstrack/eldamo v0.8.14`, 22,674 entries) loaded once at startup. The mental model: *MCP exposes the tools; A2A exposes the agent that uses them.*
 
 The server is designed for portability and serverless agility: it can be run locally as a native desktop service via either the prebuilt binaries or built from source, or deployed securely as a multi-user, OAuth-gated remote server on Google Cloud Run.
 
-This repository bundles the **MCP Server**, the **A2A agent surface**, and a set of **Linguistic Agent Skills** for Tolkien linguistic tasks (translation, name generation, and neologism composition).
+This repository bundles the **MCP Server**, the **A2A agent surface**, and four **Linguistic Agent Skills** for Tolkien linguistic tasks (translation, name generation, neologism composition, and etymology diagramming).
 
-It features a secure, modern (2026-standard) **OAuth 2.1 Authentication Layer** utilizing **Client ID Metadata Documents (CIMD)**, **Firebase Auth**, and **GCP Cloud Run**.
+It features a secure, modern (2026-standard) **OAuth 2.1 Authentication Layer** utilizing **Client ID Metadata Documents (CIMD)**, **RFC 7591 Dynamic Client Registration (DCR)**, **Firebase Auth**, and **GCP Cloud Run**.
 
 ---
 
@@ -24,7 +24,7 @@ It features a secure, modern (2026-standard) **OAuth 2.1 Authentication Layer** 
 Get a local Eldamo server running on your machine in under 30 seconds:
 
 ```bash
-# 1. Clone the repository (requires Go 1.26+)
+# 1. Clone the repository (requires Go 1.27.5+)
 git clone https://github.com/ghchinoy/eldamoapi.git
 cd eldamoapi
 
@@ -32,7 +32,7 @@ cd eldamoapi
 make run-dev
 ```
 
-The server will listen on `http://127.0.0.1:8080` with `AUTH_BYPASS=true`. You can then point your local agent (e.g. OpenCode) to `http://127.0.0.1:8080/sse`. See the [Developer Guide](docs/DEVELOPMENT.md) for full compilation and testing workflows.
+The server will listen on `http://127.0.0.1:8080` with `AUTH_BYPASS=true`. You can then point your local agent (e.g. OpenCode) to `http://127.0.0.1:8080/mcp` (or the legacy `/sse` alias). See the [Developer Guide](docs/DEVELOPMENT.md) for full compilation and testing workflows.
 
 
 ## 📖 Table of Contents
@@ -51,7 +51,7 @@ The server will listen on `http://127.0.0.1:8080` with `AUTH_BYPASS=true`. You c
 
 ## 🛠️ Exposed MCP Tools, Prompts & Resources
 
-The server exposes specialized tools, workflow prompts, and read-only resources conforming to the Model Context Protocol specification. All read tools carry `readOnlyHint: true` annotations and feature **dual-emit results** (returning both markdown/text `content` and typed JSON `structuredContent` matching published `outputSchema`s).
+The server exposes specialized tools, workflow prompts, read-only resources (including a URI template), and argument completions conforming to the Model Context Protocol (`2026-07-28` / `go-sdk v1.9.1`). All read tools carry `readOnlyHint: true` annotations, SEP-2549 cache hints (`SetCacheable`), and **dual-emit results** (returning both markdown/text `content` and typed JSON `structuredContent` matching published `outputSchema`s).
 
 ### 🛠️ Tools
 
@@ -67,18 +67,23 @@ The server exposes specialized tools, workflow prompts, and read-only resources 
 4. **`get_root_anchors`** (*Title:* "Root Anchors")
    * Retrieves proper names (characters, places, stars, weapons) derived from a root ID.
    * **Arguments:** `id` (required page-id)
-5. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional)
+5. **`get_etymology_graph`** (*Title:* "Etymology Graph")
+   * Traverses a bounded multi-hop etymology subgraph (roots, cognates, derivations, and proper-name anchors) for one or more seed IDs/words.
+   * **Arguments:** `ids` (required list of page-ids), `max_depth`, `max_nodes`
+6. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional)
    * Synthesizes audio pronunciation via Kokoro-based TTS when `ELVISH_TTS_URL` is set.
 
-### 📝 Prompts
-Standard MCP workflow prompts sharing single-source instructions with our A2A skills:
+### 📝 Prompts & Completions
+Standard MCP workflow prompts sharing single-source instructions with our A2A skills and `skills/` directory, backed by an MCP `CompletionHandler` for language and word-prefix suggestions:
 * **`tolkien-translation`**: Guided translation workflow prompt into Quenya or Sindarin.
 * **`tolkien-name-generator`**: Guided name generation prompt with compounding rules and suffixes.
 * **`neologism-builder`**: Guided neologism coining prompt with two-path choices and 100-point rubric.
+* **`etymology-diagram`**: Guided etymology graph visualization prompt paired with the bundled Mithlond Graphviz theme.
 
-### 📦 Resources
+### 📦 Resources & Templates
 * **`eldamo://agent-card`**: Returns the JSON AgentCard metadata describing agent capabilities.
-* **`eldamo://lexicon/stats`**: Returns summary JSON statistics (total words, keyword indices) for the in-memory index.
+* **`eldamo://lexicon/stats`**: Returns summary JSON statistics (total words, keyword indices) plus embedded dataset provenance (`eldamo_version`, `source_tag`, `source_commit`, `bundle_sha256`, `generated_at` from `data/manifest.json`).
+* **`eldamo://word/{id}`** *(ResourceTemplate)*: Fetches a single lexicon entry by page-id as structured JSON.
 
 
 ## 🤝 A2A Agent Surface
@@ -132,10 +137,13 @@ This repository bundles specialized linguistic agent skills within the `skills/`
 ### 3. `tolkien-translation`
 * **TL;DR:** Translates English phrases into Tolkien's main languages (Quenya, Sindarin, and Adûnaic). Analyzes sentence grammar, verb conjugations, adjective agreements, and case morphology, ensuring appropriate historical dialect selection.
 
+### 4. `etymology-diagram`
+* **TL;DR:** Queries `get_etymology_graph` and renders publication-grade etymology diagrams (SVG/PNG/WebP) using the bundled Apache-2.0 **Mithlond Graphviz** theme (`skills/etymology-diagram/scripts/mithlond.gvpr` + `render.sh`, supporting light and dark palettes).
+
 ### 🧩 Agent Plugins Specification v1.0.0
 This repository is packaged as a conformant **[Agent Plugin](https://agent-plugins.org)**:
 - **`plugin.json`**: Root manifest declaring metadata, capabilities, and schema (`https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`).
-- **`mcp.json`**: MCP configuration declaring the remote Streamable HTTP endpoint (`https://candir.mithlond.com/sse`).
+- **`mcp.json`**: MCP configuration declaring the remote Streamable HTTP endpoint (`https://candir.mithlond.com/mcp`).
 - **`skills/`**: Standard directory containing `SKILL.md` workflow documents conforming to [Agent Skills](https://agentskills.io).
 
 
@@ -164,7 +172,7 @@ Add this to your global `~/.config/opencode/opencode.json` or local workspace `o
   "mcp": {
     "eldamo-local": {
       "type": "remote",
-      "url": "http://127.0.0.1:8080/sse",
+      "url": "http://127.0.0.1:8080/mcp",
       "enabled": true
     }
   }
@@ -178,7 +186,7 @@ Add this to your `claude_desktop_config.json` file:
   "mcpServers": {
     "eldamo-local": {
       "type": "remote",
-      "url": "http://127.0.0.1:8080/sse"
+      "url": "http://127.0.0.1:8080/mcp"
     }
   }
 }
@@ -207,7 +215,7 @@ Create an **`opencode.json`** file in the root of your local workspace directory
   "mcp": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "enabled": true,
       "oauth": {
         "clientId": "https://www.mithlond.com/metadata.json",
@@ -231,7 +239,7 @@ Add the server block to your global configuration file at **`~/.config/opencode/
   "mcp": {
     "eldamo-remote": {
       "type": "remote",
-      "url": "https://candir.mithlond.com/sse",
+      "url": "https://candir.mithlond.com/mcp",
       "enabled": true,
       "oauth": {
         "clientId": "https://www.mithlond.com/metadata.json",
@@ -253,13 +261,13 @@ Add the server block to your global configuration file at **`~/.config/opencode/
 The Eldamo MCP Server is engineered for zero-dependency portability and stateless scale-to-zero serverless environments. 
 
 ### Key Architectural Pillars:
-* **Dual-Protocol, Single Binary:** MCP (`/sse`, transactional tools) and A2A (`/a2a`, interactional skills) share one `net/http` mux, one OAuth gate, and one lexicon index — no second service to deploy. See [Dual-Protocol Architecture](docs/dual-protocol-architecture.md).
-* **Gzip Embed Engine (`go:embed`):** Paul Strack's complete 24.8MB flat XML lexicon is preprocessed and embedded directly inside the statically compiled Go binary as a highly compressed gzip dataset (~4.5MB).
-* **Double-Index Search Engine:** On startup, the server decompresses the dataset in under **20ms** and constructs in-memory prefix tries and inverted keyword indexes, allowing sub-millisecond search query latencies.
-* **Low-Footprint Serverless Deployment:** The entire active runtime (tries, indices, and streamable multiplexers) consumes only **~40-50MB of RAM**, allowing us to deploy to cheap Google Cloud Run container instances.
-* **Stateless Security Gateway:** Authentication is anchored on **OAuth 2.1** and **Client ID Metadata Documents (CIMD)**, issuing signed stateless JWTs (`MITHLOND_ACCESS_TOKEN`). No database checks are executed during active tool/skill queries.
+* **Dual-Protocol, Single Binary:** MCP (`/mcp`, `/sse`, `/`, transactional tools) and A2A (`/a2a`, interactional skills) share one `net/http` mux, one OAuth gate, and one lexicon index — no second service to deploy. See [Dual-Protocol Architecture](docs/dual-protocol-architecture.md).
+* **Gzip Embed Engine (`go:embed`):** Paul Strack's Eldamo lexicon (`v0.8.14`, 22,674 entries) is preprocessed and embedded directly inside the statically compiled Go binary as a gzipped JSONL dataset (~4.5MB) alongside `data/manifest.json` provenance metadata. Run `make check-eldamo` to check for upstream releases.
+* **Double-Index Search Engine:** On startup, the server decompresses the dataset in under **20ms** and constructs in-memory prefix tries, inverted keyword indexes, and derivation graphs, allowing sub-millisecond search query latencies.
+* **Right-Sized Serverless Deployment:** The baseline in-memory index uses ~40–50MB RAM; Cloud Run runs with **`512Mi` RAM (`GOMEMLIMIT=440MiB`)** and 1 vCPU to provide comfortable GC headroom under 30–50× parallel MCP tool-call bursts.
+* **Hardened OAuth 2.1 Gateway & Observability:** Powered by `mcpkit v0.1.1` — supports both **CIMD** and **RFC 7591 DCR** (90-day TTL), RFC 8707 `aud` validation, SSRF-safe fetches, IPv6 `/64` LRU rate limiters, locally verified HS256 JWTs with a **60-second cached Firestore revocation check** (plus immediate refresh-token revocation), and trace-correlated Cloud Logging JSON telemetry ([docs/observability.md](docs/observability.md)).
 
-For the dual-protocol design, see [Dual-Protocol Architecture](docs/dual-protocol-architecture.md). For a deep technical dive into the OAuth/CIMD patterns, Firestore schemas, the loopback-agnostic callback matching (RFC 8252), or infrastructure hardening blueprints, see the [Detailed Architecture & Design Notes](docs/architecture.md). For testing procedures, see the [Test Plan](docs/test-plan.md).
+For the dual-protocol design, see [Dual-Protocol Architecture](docs/dual-protocol-architecture.md). For a deep technical dive into the OAuth/CIMD/DCR patterns, Firestore schemas, loopback-agnostic callback matching (RFC 8252), and infrastructure hardening, see the [Detailed Architecture & Design Notes](docs/architecture.md). For testing procedures, see the [Test Plan](docs/test-plan.md).
 
 
 ## ⚙️ Environment Variables & Configuration
@@ -275,9 +283,11 @@ The backend uses the following environment variables, evaluated with fallback/pr
 | `SERVICE_NAME`| Cloud Run deployment name. | Sourced from `.env`; defaults to `eldamo-mcp-server`. |
 | `FIREBASE_PROJECT_ID` | Project ID for Firebase Admin verification. | Matches `GCP_PROJECT`. Defaults to `testingproject-19c4c`. |
 | `FIREBASE_DATABASE` | Targets specific Firestore DB instance. | Sourced from `.env`; defaults to **`mithlond-services`** (NOT `(default)`). |
-| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | Sourced from `.env`; **dynamically generated as a random 32-char hex string** on first deploy if missing. |
+| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | Sourced from `.env`; **dynamically generated as a random 64-char hex string** (`openssl rand -hex 32`) on first deploy if missing. |
+| `TRUSTED_PROXY_HOPS` | Number of trusted reverse-proxy hops for client IP and `X-Forwarded-Host` extraction. | Defaults to `0` locally; set to `1` in Cloud Run via `scripts/deploy.sh`. |
+| `CLOUD_TRACE_PROJECT` | GCP project ID for Cloud Logging trace correlation (`X-Cloud-Trace-Context`). | Auto-set to `GCP_PROJECT` by `scripts/deploy.sh`. |
 | `GEMINI_LOCATION` | Vertex AI **API location** for Gemini skills. Separate from `GCP_REGION` — newer models (gemini-3.x) require `global`; older models work with `us-central1`. | Defaults to `global`. |
-| `GEMINI_TRANSLATE_MODEL` | Gemini model for the translate and neologism skills. When unset, both skills self-hide from the AgentCard and executor. | None — skills disabled if missing. |
+| `GEMINI_TRANSLATE_MODEL` | Gemini model for the translate and neologism skills. When unset, both skills self-hide from the AgentCard and executor. | None — skills disabled if missing (overridden by `LOCAL_LLM_BASE_URL`). |
 
 
 ## 🚀 Cloud Run Deployment
@@ -301,7 +311,8 @@ For detailed deployment blueprints and IAM safety configurations, see our [Archi
 | 🛡️ **[Administrator's Guide](docs/ADMIN_GUIDE.md)** | Managing authorized users, scopes, and JWT token issuance via `cmd/eldamo-admin`. |
 | 💡 **[Use Cases & Exercises](docs/use_cases.md)** | Worked linguistic examples and exercises for Elvish translation and neologism creation. |
 | 🏛️ **[Dual-Protocol Architecture](docs/dual-protocol-architecture.md)** | In-depth technical specification of the multiplexed MCP + A2A dual-surface architecture. |
-| 🔒 **[Security & OAuth Architecture](docs/architecture.md)** | Deep dive into OAuth 2.1, CIMD discovery, PKCE, loopback redirection, and Firestore schemas. |
+| 🔒 **[Security & OAuth Architecture](docs/architecture.md)** | Deep dive into OAuth 2.1, CIMD/DCR discovery, PKCE, loopback redirection, `mcpkit` hardening, and Firestore schemas. |
+| 📈 **[Cloud Observability](docs/observability.md)** | Structured Cloud Logging `slog` schema, log-based counter metrics, and Cloud Monitoring dashboard provisioning (`scripts/observability.sh`). |
 | 🧪 **[Test Plan](docs/test-plan.md)** | Verification matrix for MCP tools, A2A skills, OAuth endpoints, and local LLM backends. |
 | 🤖 **[Local LLM Servers](docs/local-llm-servers.md)** | Standing up local llama.cpp or MLX servers for offline Gemma 4 translation and neologisms. |
 | 📊 **[Model Evaluation](docs/model-evaluation.md)** | Quality, latency, and cost-per-token comparisons across Gemini and local Gemma models. |

@@ -3,7 +3,7 @@ digraph G {
     fontsize=12;
     rankdir=LR;
     nodesep=0.5;
-    ranksep=0.8;
+    ranksep=0.85;
     bgcolor="#F8FAFC"; // Sleek Light Mode Slate 50 background
     splines=true;
     overlap=false;
@@ -31,7 +31,7 @@ digraph G {
 
     // Clusters / Sections
     subgraph cluster_prep {
-        label="1. Dataset Pipeline";
+        label="1. Dataset Pipeline (v0.8.14)";
         labeljust="l";
         fontcolor="#0284C7"; // Sky 700
         fontsize=11;
@@ -39,12 +39,12 @@ digraph G {
         style="filled,dashed";
         fillcolor="#F0F9FF"; // Sky 50
 
-        xml_source [label="eldamo-data.xml\n(Raw Lexicon)", shape=note, fillcolor="#EEF2FF", color="#C7D2FE", fontcolor="#3730A3"];
-        parse_tool [label="xml-to-jsonl\n(Go Utility)", shape=component, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
-        jsonl_out [label="eldamo.jsonl.gz\n(Gzipped Embed)", shape=note, fillcolor="#F8FAFC", color="#E2E8F0", fontcolor="#0F172A"];
+        xml_source [label="eldamo-data.xml\n(pfstrack/eldamo v0.8.14)", shape=note, fillcolor="#EEF2FF", color="#C7D2FE", fontcolor="#3730A3"];
+        parse_tool [label="xml-to-jsonl\n(Go Utility + Diff Gate)", shape=component, fillcolor="#E0F2FE", color="#BAE6FD", fontcolor="#0369A1"];
+        jsonl_out [label="eldamo.jsonl.gz + manifest.json\n(22,674 words, go:embed)", shape=note, fillcolor="#F8FAFC", color="#E2E8F0", fontcolor="#0F172A"];
 
         xml_source -> parse_tool [label=" Stream parse"];
-        parse_tool -> jsonl_out [label=" Compress"];
+        parse_tool -> jsonl_out [label=" Compress +\nSHA-256"];
     }
 
     subgraph cluster_frontend {
@@ -57,15 +57,16 @@ digraph G {
         fillcolor="#FDF2F8"; // Pink 50
 
         fb_hosting [label="Firebase Hosting\n(www.mithlond.com)", shape=component, fillcolor="#FCE7F3", color="#FBCFE8", fontcolor="#9D174D"];
-        auth_spa [label="mcp-auth.html\n(Login & Consent SPA)", shape=window, fillcolor="#FCE7F3", color="#FBCFE8", fontcolor="#9D174D"];
+        auth_spa [label="mcp-auth.html\n(Login & Consent SPA)", shape=box, fillcolor="#FCE7F3", color="#FBCFE8", fontcolor="#9D174D"];
         firebase_auth [label="Firebase Auth\n(Google Sign-In)", shape=ellipse, fillcolor="#FCE7F3", color="#FBCFE8", fontcolor="#9D174D"];
 
-        fb_hosting -> auth_spa [label=" Serves route /mcp-auth"];
+        fb_hosting -> auth_spa [label=" Serves /mcp-auth"];
         auth_spa -> firebase_auth [label=" Authenticates user"];
     }
 
     subgraph cluster_mcp_server {
-        label="3. Cloud Run Go Backend";
+        label="3. Cloud Run Go Backend (512Mi, GOMEMLIMIT=440MiB, mcpkit v0.1.1)";
+        labelloc="b";
         labeljust="l";
         fontcolor="#047857"; // Emerald 700
         fontsize=11;
@@ -73,20 +74,23 @@ digraph G {
         style="filled,dashed";
         fillcolor="#ECFDF5"; // Emerald 50
 
-        loader [label="Data Loader\n(Embed FS)", shape=box, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-        index [label="In-Memory Index\n(Trie & Inverted Index)", shape=box, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-        oauth_handlers [label="OAuth Handlers\n(Authorize, Token Exchange,\nDCR Register)", shape=component, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-        discovery [label="Public Discovery\n(RFC 9728 PRM +\nRFC 8414 Auth Server)", shape=note, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-        auth_middleware [label="oauthMiddleware\n(Bearer JWT validation)", shape=shield, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
-        sse_server [label="SSE Multiplexer\n(/sse & POST /messages)", shape=ellipse, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        loader [label="Data Loader\n(go:embed FS)", shape=box, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        index [label="In-Memory Index\n(Trie, Inverted, Derivations,\nEtymology Graph)", shape=box, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        discovery [label="Public Discovery\n(RFC 9728 PRM, RFC 8414 CORS,\nA2A AgentCard)", shape=note, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        oauth_handlers [label="OAuth 2.1 Handlers\n(Authorize, Token/Refresh,\nDCR Rate-Limited)", shape=component, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        auth_middleware [label="oauthMiddleware + mcpkit\n(HS256 JWT, RFC 8707 aud,\n60s Revocation Cache, IPv6 /64 LRU)", shape=octagon, fillcolor="#FEE2E2", color="#FCA5A5", fontcolor="#991B1B"];
+        mcp_mux [label="MCP Multiplexer\n(/mcp, /sse, / — Stateless\nStreamable HTTP + SSE)", shape=ellipse, fillcolor="#D1FAE5", color="#A7F3D0", fontcolor="#065F46"];
+        a2a_handler [label="A2A JSON-RPC\n(/a2a — Skills +\nFirestore Taskstore)", shape=ellipse, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#5B21B6"];
 
-        loader -> index [label=" Load embedded"];
-        index -> sse_server [label=" Serve queries"];
-        auth_middleware -> sse_server [label=" Protects route"];
+        loader -> index [label=" Load once"];
+        index -> mcp_mux [label=" 6 tools, 4 prompts,\nresources, completions"];
+        index -> a2a_handler [label=" Grounded roots"];
+        auth_middleware -> mcp_mux [label=" gate(lexicon:read)"];
+        auth_middleware -> a2a_handler [label=" claimsInterceptor\n(agent:invoke)"];
     }
 
     subgraph cluster_storage {
-        label="4. Cloud Firestore";
+        label="4. Cloud Firestore & Observability";
         labeljust="l";
         fontcolor="#B45309"; // Amber 700
         fontsize=11;
@@ -94,14 +98,12 @@ digraph G {
         style="filled,dashed";
         fillcolor="#FEF3C7"; // Amber 50
 
-        firestore_db [label="authorized_users, mcp_auth_codes\n& registered_clients\n(mithlond-services database)", shape=cylinder, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
-        ttl_policy [label="5-min TTL Policy\n(Automatic expiry)", shape=component, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
-
-        firestore_db -> ttl_policy [label=" Purges codes"];
+        firestore_db [label="Firestore (mithlond-services)\nauthorized_users · access_requests\nmcp_auth_codes (5m TTL)\nregistered_clients (90d TTL)\na2a_tasks (7d TTL)", shape=cylinder, fillcolor="#FDE68A", color="#FCD34D", fontcolor="#78350F"];
+        cloud_obs [label="Cloud Logging & Monitoring\n(JSON slog, Trace Correlation,\n4 Counter Metrics, Dashboard)", shape=component, fillcolor="#FEF9C3", color="#FDE047", fontcolor="#713F12"];
     }
 
     subgraph cluster_client {
-        label="5. MCP Clients";
+        label="5. MCP & A2A Clients";
         labeljust="l";
         fontcolor="#6D28D9"; // Violet 700
         fontsize=11;
@@ -111,18 +113,28 @@ digraph G {
 
         client_domain [label="CIMD Client\n(hosts metadata.json)\ne.g. opencode", shape=folder, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#4C1D95"];
         agent [label="DCR Client\n(auto-registers)\ne.g. Gemini Spark", shape=box, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#4C1D95"];
+        a2a_cli [label="A2A Client\n(a2acli / orchestrators)", shape=box, fillcolor="#EDE9FE", color="#DDD6FE", fontcolor="#4C1D95"];
     }
 
     // Connections across sections
     jsonl_out -> loader [label=" Embedded FS", style=dashed, color="#0284C7"];
     fb_hosting -> oauth_handlers [label=" Proxy rewrites\n/api/oauth/**", color="#BE185D"];
     auth_spa -> oauth_handlers [label=" POST ID Token\n+ client_id", color="#BE185D"];
-    oauth_handlers -> firestore_db [label=" Manage Users,\nAuth Codes &\nRegistered Clients", color="#B45309"];
-    oauth_handlers -> client_domain [label=" CIMD Fetch\n(SSRF-safe GET)", color="#047857", style=dashed];
-    client_domain -> fb_hosting [label=" 1. Initiate OAuth\n(CIMD path)", color="#6D28D9"];
-    client_domain -> oauth_handlers [label=" 2. Token exchange", color="#6D28D9"];
-    client_domain -> auth_middleware [label=" 3. Bearer JWT", color="#6D28D9"];
+    oauth_handlers -> firestore_db [label=" Users, Codes,\nDCR Clients", color="#B45309"];
+    auth_middleware -> firestore_db [label=" 60s revocation cache", style=dashed, color="#B45309"];
+    a2a_handler -> firestore_db [label=" Persist a2a_tasks", color="#B45309"];
+    auth_middleware -> cloud_obs [label=" Structured logs\n(sub, client_id, tool)", style=dashed, color="#A16207"];
+    oauth_handlers -> client_domain [label=" CIMD Fetch\n(SSRF-safe, 64 KiB cap)", color="#047857", style=dashed];
+
+    client_domain -> discovery [label=" 1. PRM + AS metadata", color="#0284C7"];
+    client_domain -> fb_hosting [label=" 2. Consent (CIMD)", color="#6D28D9"];
+    client_domain -> oauth_handlers [label=" 3. PKCE token exchange", color="#6D28D9"];
+    client_domain -> auth_middleware [label=" 4. Bearer JWT (/mcp)", color="#6D28D9"];
+
     agent -> oauth_handlers [label=" 1. DCR Register\n(POST /api/oauth/register)", color="#4C1D95"];
-    agent -> fb_hosting [label=" 2. Consent\n(/mcp-auth)", color="#4C1D95"];
-    agent -> auth_middleware [label=" 3. Bearer JWT", color="#4C1D95"];
+    agent -> fb_hosting [label=" 2. Consent (/mcp-auth)", color="#4C1D95"];
+    agent -> auth_middleware [label=" 3. Bearer JWT (/mcp)", color="#4C1D95"];
+
+    a2a_cli -> discovery [label=" Discover AgentCard", color="#0284C7"];
+    a2a_cli -> auth_middleware [label=" Bearer JWT (/a2a)", color="#5B21B6"];
 }

@@ -61,8 +61,8 @@ fi
 echo "Resolved Deployed Service URL: $SERVICE_URL"
 echo "========================================="
 
-# 3. Check 1: Liveness & Discovery Probe
-echo -n "Check 1: Liveness & Discovery Metadata... "
+# 3. Check 1: Liveness & Discovery Probes (RFC 8414 + RFC 9728)
+echo -n "Check 1a: OAuth Authorization Server Metadata (RFC 8414)... "
 DISCOVERY_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$SERVICE_URL/.well-known/oauth-authorization-server")
 if [ "$DISCOVERY_STATUS" -eq 200 ]; then
     echo "✅ PASS (Status 200)"
@@ -71,27 +71,45 @@ else
     exit 1
 fi
 
+echo -n "Check 1b: Protected Resource Metadata (/mcp, RFC 9728)... "
+PRM_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$SERVICE_URL/.well-known/oauth-protected-resource/mcp")
+if [ "$PRM_STATUS" -eq 200 ]; then
+    echo "✅ PASS (Status 200)"
+else
+    echo "❌ FAIL (Status $PRM_STATUS)"
+    exit 1
+fi
+
 # 4. Check 2: Active Authentication Layer (Require Token)
-echo -n "Check 2: Auth Middleware Blocking (/sse without token)... "
+echo -n "Check 2a: Auth Middleware Blocking (/mcp without token)... "
+UNAUTH_MCP=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$SERVICE_URL/mcp" -d '{}')
+if [ "$UNAUTH_MCP" -eq 401 ]; then
+    echo "✅ PASS (Middleware active, returned 401 Unauthorized)"
+else
+    echo "❌ FAIL (Expected 401 on /mcp, but got $UNAUTH_MCP)"
+    exit 1
+fi
+
+echo -n "Check 2b: Auth Middleware Blocking (/sse without token)... "
 UNAUTH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "$SERVICE_URL/sse")
 if [ "$UNAUTH_RESPONSE" -eq 401 ]; then
     echo "✅ PASS (Middleware active, returned 401 Unauthorized)"
 else
-    echo "❌ FAIL (Expected 401, but got $UNAUTH_RESPONSE)"
+    echo "❌ FAIL (Expected 401 on /sse, but got $UNAUTH_RESPONSE)"
     exit 1
 fi
 
 # 5. Check 3: Valid Auth Access (JWT Verification)
 echo "Check 3: Testing valid JWT access..."
-echo "Generating secure access token..."
-TOKEN=$(go run "$PROJECT_ROOT/scripts/gen-token/main.go")
+echo "Generating secure access token via eldamo-admin..."
+TOKEN=$(go run "$PROJECT_ROOT/cmd/eldamo-admin" token post-deploy-check)
 
 if [ -z "$TOKEN" ]; then
     echo "❌ Error: Failed to generate local test token."
     exit 1
 fi
 
-echo "Sending authenticated request to SSE endpoint..."
+echo "Sending authenticated request to legacy SSE endpoint (/sse)..."
 # We use a standard GET request with a 3-second timeout to capture headers of the active stream
 SSE_HEADER=$(curl -s -i \
     -H "Authorization: Bearer $TOKEN" \
