@@ -232,8 +232,8 @@ func TestSkillsDiscovery_Valid(t *testing.T) {
 		}
 	}
 
-	if skillCount < 3 {
-		t.Errorf("Expected at least 3 skills in skills/, discovered %d", skillCount)
+	if skillCount < 4 {
+		t.Errorf("Expected at least 4 skills in skills/, discovered %d", skillCount)
 	}
 }
 
@@ -246,5 +246,8 @@ func TestEmbeddedSkills_NonEmpty(t *testing.T) {
 	}
 	if nameGenSkillMD == "" {
 		t.Error("Embedded nameGenSkillMD is empty")
+	}
+	if etymologyDiagramSkillMD == "" {
+		t.Error("Embedded etymologyDiagramSkillMD is empty")
 	}
 }

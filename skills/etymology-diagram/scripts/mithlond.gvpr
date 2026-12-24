@@ -1,0 +1,319 @@
+/*
+ * mithlond.gvpr — Apache-2.0 semantic Graphviz theme for Eldamo etymology &
+ * word-formation diagrams ("Mithlond Day" light & "Mithlond Night" dark).
+ *
+ * Usage:
+ *   gvpr -c -a light -f mithlond.gvpr input.dot | dot -Tsvg -o out-light.svg
+ *   gvpr -c -a dark  -f mithlond.gvpr input.dot | dot -Tsvg -o out-dark.svg
+ *
+ * Semantic classes supported (space-separated in class="..."):
+ *   Clusters : cat-cobalt (Quenya), cat-emerald (Sindarin), muted, legend
+ *   Nodes    : terminal (roots), emphasis (focus word), badge (reconstructed stem),
+ *              primary (resultant neologism), muted (conceptual kin)
+ *   Edges    : cat-cobalt, cat-emerald, invoke (morphological formation),
+ *              async (attested model/analogy), weak, muted
+ */
+
+BEGIN {
+  int dark = 0;
+  if (ARGC > 0 && ARGV[0] == "dark") {
+    dark = 1;
+  }
+
+  string font_ui = "Helvetica Neue, Helvetica, Arial, sans-serif";
+
+  /* Palette tokens */
+  string c_bg, c_ink, c_ink_sub, c_node_bg, c_node_bd;
+  string c_term_bg, c_term_bd, c_term_ink;
+  string c_emph_bg, c_emph_bd, c_emph_ink;
+  string c_badge_bg, c_badge_bd, c_badge_ink;
+  string c_prim_bg, c_prim_bd, c_prim_ink;
+  string c_mute_bg, c_mute_bd, c_mute_ink;
+
+  string c_cl_bg, c_cl_bd, c_cl_ink;
+  string c_cob_bg, c_cob_bd, c_cob_ink, c_cob_edge;
+  string c_eme_bg, c_eme_bd, c_eme_ink, c_eme_edge;
+  string c_oth_bg, c_oth_bd, c_oth_ink;
+
+  string c_edge_def, c_edge_mute, c_edge_lbl;
+
+  if (dark == 0) {
+    /* Mithlond Day — warm parchment, sapphire Quenya, emerald Sindarin, mithril roots */
+    c_bg        = "#FAF8F4";
+    c_ink       = "#1C2430";
+    c_ink_sub   = "#526071";
+
+    c_node_bg   = "#FFFFFF";
+    c_node_bd   = "#CBD5E1";
+
+    c_term_bg   = "#EEF2F6";
+    c_term_bd   = "#64748B";
+    c_term_ink  = "#0F172A";
+
+    c_emph_bg   = "#EFF6FF";
+    c_emph_bd   = "#1D4ED8";
+    c_emph_ink  = "#1E3A8A";
+
+    c_badge_bg  = "#FFFDF7";
+    c_badge_bd  = "#8B6F47";
+    c_badge_ink = "#4A3B28";
+
+    c_prim_bg   = "#0F4C5C";
+    c_prim_bd   = "#D97706";
+    c_prim_ink  = "#FFFFFF";
+
+    c_mute_bg   = "#F3F4F6";
+    c_mute_bd   = "#9CA3AF";
+    c_mute_ink  = "#6B7280";
+
+    c_cl_bg     = "#F1F5F9";
+    c_cl_bd     = "#94A3B8";
+    c_cl_ink    = "#334155";
+
+    c_cob_bg    = "#EFF6FF";
+    c_cob_bd    = "#60A5FA";
+    c_cob_ink   = "#1E40AF";
+    c_cob_edge  = "#2563EB";
+
+    c_eme_bg    = "#ECFDF5";
+    c_eme_bd    = "#34D399";
+    c_eme_ink   = "#065F46";
+    c_eme_edge  = "#059669";
+
+    c_oth_bg    = "#F8FAFC";
+    c_oth_bd    = "#CBD5E1";
+    c_oth_ink   = "#64748B";
+
+    c_edge_def  = "#475569";
+    c_edge_mute = "#94A3B8";
+    c_edge_lbl  = "#475569";
+  } else {
+    /* Mithlond Night — starlit navy, luminous sapphire & emerald, gilded neologisms */
+    c_bg        = "#0F172A";
+    c_ink       = "#F1F5F9";
+    c_ink_sub   = "#94A3B8";
+
+    c_node_bg   = "#1E293B";
+    c_node_bd   = "#475569";
+
+    c_term_bg   = "#1E293B";
+    c_term_bd   = "#94A3B8";
+    c_term_ink  = "#E2E8F0";
+
+    c_emph_bg   = "#172554";
+    c_emph_bd   = "#60A5FA";
+    c_emph_ink  = "#EFF6FF";
+
+    c_badge_bg  = "#292524";
+    c_badge_bd  = "#D6B88D";
+    c_badge_ink = "#F5E6D0";
+
+    c_prim_bg   = "#0F766E";
+    c_prim_bd   = "#FBBF24";
+    c_prim_ink  = "#FFFFFF";
+
+    c_mute_bg   = "#1E293B";
+    c_mute_bd   = "#475569";
+    c_mute_ink  = "#94A3B8";
+
+    c_cl_bg     = "#162033";
+    c_cl_bd     = "#475569";
+    c_cl_ink    = "#CBD5E1";
+
+    c_cob_bg    = "#0F1D3A";
+    c_cob_bd    = "#3B82F6";
+    c_cob_ink   = "#93C5FD";
+    c_cob_edge  = "#60A5FA";
+
+    c_eme_bg    = "#0B2520";
+    c_eme_bd    = "#10B981";
+    c_eme_ink   = "#6EE7B7";
+    c_eme_edge  = "#34D399";
+
+    c_oth_bg    = "#161E2E";
+    c_oth_bd    = "#334155";
+    c_oth_ink   = "#94A3B8";
+
+    c_edge_def  = "#94A3B8";
+    c_edge_mute = "#64748B";
+    c_edge_lbl  = "#CBD5E1";
+  }
+
+  int hasClass(string cls, string token) {
+    if (cls == "") {
+      return 0;
+    }
+    string padded = " " + cls + " ";
+    string needle = " " + token + " ";
+    return index(padded, needle) >= 0;
+  }
+
+  void styleCluster(graph_t sg) {
+    if (length(sg.name) < 8 || substr(sg.name, 0, 8) != "cluster_") {
+      return;
+    }
+    string scls = aget(sg, "class");
+    aset(sg, "fontname", font_ui);
+    aset(sg, "fontsize", "11");
+    aset(sg, "margin", "14");
+    if (hasClass(scls, "legend")) {
+      aset(sg, "style", "filled");
+      aset(sg, "fillcolor", "transparent");
+      aset(sg, "color", "transparent");
+      aset(sg, "penwidth", "0");
+      aset(sg, "fontcolor", c_ink_sub);
+      aset(sg, "fontsize", "10");
+    } else if (hasClass(scls, "cat-cobalt")) {
+      aset(sg, "style", "rounded,filled");
+      aset(sg, "fillcolor", c_cob_bg);
+      aset(sg, "color", c_cob_bd);
+      aset(sg, "fontcolor", c_cob_ink);
+      aset(sg, "penwidth", "1.2");
+    } else if (hasClass(scls, "cat-emerald")) {
+      aset(sg, "style", "rounded,filled");
+      aset(sg, "fillcolor", c_eme_bg);
+      aset(sg, "color", c_eme_bd);
+      aset(sg, "fontcolor", c_eme_ink);
+      aset(sg, "penwidth", "1.2");
+    } else if (hasClass(scls, "muted")) {
+      aset(sg, "style", "rounded,filled");
+      aset(sg, "fillcolor", c_oth_bg);
+      aset(sg, "color", c_oth_bd);
+      aset(sg, "fontcolor", c_oth_ink);
+      aset(sg, "penwidth", "1.0");
+    } else {
+      aset(sg, "style", "rounded,filled");
+      aset(sg, "fillcolor", c_cl_bg);
+      aset(sg, "color", c_cl_bd);
+      aset(sg, "fontcolor", c_cl_ink);
+      aset(sg, "penwidth", "1.1");
+    }
+  }
+
+  void styleSubgraphs(graph_t g) {
+    graph_t sg1, sg2;
+    for (sg1 = fstsubg(g); sg1 != NULL; sg1 = nxtsubg(sg1)) {
+      styleCluster(sg1);
+      for (sg2 = fstsubg(sg1); sg2 != NULL; sg2 = nxtsubg(sg2)) {
+        styleCluster(sg2);
+      }
+    }
+  }
+}
+
+BEG_G {
+  aset($G, "bgcolor", c_bg);
+  aset($G, "fontname", font_ui);
+  aset($G, "fontsize", "14");
+  aset($G, "fontcolor", c_ink);
+  aset($G, "labelloc", "t");
+  aset($G, "pad", "0.35");
+  aset($G, "splines", "true");
+
+  styleSubgraphs($G);
+}
+
+N {
+  string ncls = aget($, "class");
+  string lbl = aget($, "label");
+
+  aset($, "fontname", font_ui);
+  aset($, "fontsize", "11");
+
+  /* Legend dummy anchor nodes (empty label) */
+  if (lbl == "" && aget($, "width") != "") {
+    aset($, "shape", "point");
+    aset($, "style", "invis");
+    aset($, "width", "0.02");
+    aset($, "height", "0.02");
+  } else if (hasClass(ncls, "primary")) {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled");
+    aset($, "fillcolor", c_prim_bg);
+    aset($, "color", c_prim_bd);
+    aset($, "fontcolor", c_prim_ink);
+    aset($, "penwidth", "2.0");
+    aset($, "margin", "0.20,0.12");
+  } else if (hasClass(ncls, "badge")) {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled,dashed");
+    aset($, "fillcolor", c_badge_bg);
+    aset($, "color", c_badge_bd);
+    aset($, "fontcolor", c_badge_ink);
+    aset($, "penwidth", "1.3");
+    aset($, "margin", "0.16,0.08");
+    aset($, "fontsize", "10");
+  } else if (hasClass(ncls, "terminal")) {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled");
+    aset($, "fillcolor", c_term_bg);
+    aset($, "color", c_term_bd);
+    aset($, "fontcolor", c_term_ink);
+    aset($, "penwidth", "1.6");
+    aset($, "margin", "0.18,0.10");
+  } else if (hasClass(ncls, "emphasis")) {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled");
+    aset($, "fillcolor", c_emph_bg);
+    aset($, "color", c_emph_bd);
+    aset($, "fontcolor", c_emph_ink);
+    aset($, "penwidth", "1.8");
+    aset($, "margin", "0.18,0.10");
+  } else if (hasClass(ncls, "muted")) {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled,dotted");
+    aset($, "fillcolor", c_mute_bg);
+    aset($, "color", c_mute_bd);
+    aset($, "fontcolor", c_mute_ink);
+    aset($, "penwidth", "1.1");
+    aset($, "margin", "0.16,0.09");
+  } else {
+    aset($, "shape", "box");
+    aset($, "style", "rounded,filled");
+    aset($, "fillcolor", c_node_bg);
+    aset($, "color", c_node_bd);
+    aset($, "fontcolor", c_ink);
+    aset($, "penwidth", "1.2");
+    aset($, "margin", "0.18,0.10");
+  }
+}
+
+E {
+  string st = aget($, "style");
+  if (st == "invis") {
+    /* Preserve invisible layout-anchoring edges untouched */
+  } else {
+    string ecls = aget($, "class");
+    string ec = c_edge_def;
+
+    if (hasClass(ecls, "cat-cobalt")) {
+      ec = c_cob_edge;
+    } else if (hasClass(ecls, "cat-emerald")) {
+      ec = c_eme_edge;
+    } else if (hasClass(ecls, "muted") || hasClass(ecls, "weak")) {
+      ec = c_edge_mute;
+    }
+
+    aset($, "fontname", font_ui);
+    aset($, "fontsize", "9.5");
+    aset($, "fontcolor", c_edge_lbl);
+    aset($, "arrowsize", "0.72");
+
+    if (hasClass(ecls, "invoke")) {
+      /* Double parallel stroke for synchronic morphological composition */
+      aset($, "color", ec + ":invis:" + ec);
+      aset($, "penwidth", "1.15");
+    } else if (hasClass(ecls, "async")) {
+      aset($, "color", ec);
+      aset($, "style", "dashed");
+      aset($, "penwidth", "1.25");
+    } else if (hasClass(ecls, "weak") || hasClass(ecls, "muted")) {
+      aset($, "color", ec);
+      aset($, "style", "dotted");
+      aset($, "penwidth", "1.05");
+    } else {
+      aset($, "color", ec);
+      aset($, "penwidth", "1.35");
+    }
+  }
+}

@@ -63,6 +63,14 @@ type GetRootAnchorsArgs struct {
 	ID string `json:"id" jsonschema:"The unique page-id of the root or base word (e.g., '2071154627' for root LIK)"`
 }
 
+type GetEtymologyGraphArgs struct {
+	IDs       []string `json:"ids" jsonschema:"One or more Eldamo page IDs to anchor the etymological lineage graph (e.g., ['662130851', '1583596137'])"`
+	Direction string   `json:"direction,omitempty" jsonschema:"Traversal direction: 'ancestors', 'descendants', or 'both' (defaults to 'both')"`
+	MaxDepth  int      `json:"max_depth,omitempty" jsonschema:"Maximum derivation hops from seed IDs (default 3, max 6)"`
+	Format    string   `json:"format,omitempty" jsonschema:"Output format: 'json' (default), 'dot' (semantic Graphviz DOT for Mithlond/Lustrous themes), or 'both'"`
+	Title     string   `json:"title,omitempty" jsonschema:"Optional diagram title when format includes 'dot'"`
+}
+
 type RenderElvishAudioArgs struct {
 	Text  string  `json:"text" jsonschema:"The Elvish word or phrase to pronounce."`
 	Voice string  `json:"voice,omitempty" jsonschema:"Optional voice identifier (e.g., 'sarah', 'bella', 'adam')."`
@@ -90,6 +98,11 @@ type GetRootAnchorsResult struct {
 	ID      string            `json:"id"`
 	Count   int               `json:"count"`
 	Anchors []*index.FlatWord `json:"anchors"`
+}
+
+type GetEtymologyGraphResult struct {
+	Graph *index.EtymologyGraph `json:"graph"`
+	DOT   string                `json:"dot,omitempty"`
 }
 
 func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, args RenderElvishAudioArgs) (*mcp.CallToolResult, any, error) {
@@ -370,6 +383,82 @@ func getRootAnchorsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 	}, out, nil
 }
 
+func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, args GetEtymologyGraphArgs) (*mcp.CallToolResult, *GetEtymologyGraphResult, error) {
+	log.Printf("[Tool Call] get_etymology_graph: ids=%v, direction=%q, max_depth=%d, format=%q",
+		args.IDs, args.Direction, args.MaxDepth, args.Format)
+
+	if len(args.IDs) == 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: ids must contain at least one Eldamo page ID"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	format := strings.ToLower(strings.TrimSpace(args.Format))
+	switch format {
+	case "", "json", "dot", "both":
+		if format == "" {
+			format = "json"
+		}
+	default:
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: invalid format %q (expected 'json', 'dot', or 'both')", args.Format)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	graph := lexiconIndex.BuildEtymologyGraph(args.IDs, args.Direction, args.MaxDepth, index.DefaultEtymologyMaxNodes)
+	if len(graph.Nodes) == 0 {
+		log.Printf("[Tool Result] get_etymology_graph: no valid entries found for ids=%v", args.IDs)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("No Eldamo entries found for seed IDs %v.", args.IDs)},
+			},
+		}, &GetEtymologyGraphResult{Graph: graph}, nil
+	}
+
+	var dot string
+	if format == "dot" || format == "both" {
+		dot = graph.RenderLustrousDOT(args.Title)
+	}
+
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "Etymology graph: %d nodes, %d edges (direction=%s, max_depth=%d",
+		len(graph.Nodes), len(graph.Edges), graph.Direction, graph.MaxDepth)
+	if graph.Truncated {
+		msg.WriteString(", truncated")
+	}
+	msg.WriteString(").")
+
+	if format == "json" || format == "both" {
+		resBytes, err := json.MarshalIndent(graph, "", "  ")
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to marshal etymology graph: %w", err)
+		}
+		fmt.Fprintf(&msg, "\n\n```json\n%s\n```", string(resBytes))
+	}
+	if format == "dot" || format == "both" {
+		fmt.Fprintf(&msg, "\n\n```dot\n%s```", dot)
+	}
+
+	log.Printf("[Tool Result] get_etymology_graph: nodes=%d, edges=%d, format=%s",
+		len(graph.Nodes), len(graph.Edges), format)
+
+	out := &GetEtymologyGraphResult{
+		Graph: graph,
+		DOT:   dot,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: msg.String()},
+		},
+	}, out, nil
+}
+
 func sseLoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[HTTP Request] %s %s from %s (User-Agent: %s)", r.Method, r.URL.Path, r.RemoteAddr, r.UserAgent())
@@ -610,8 +699,8 @@ func createMCPServer() *mcp.Server {
 		Icons:       eldamoIcons,
 	}, &mcp.ServerOptions{
 		Instructions: "Search Tolkien's Elvish languages (Quenya, Sindarin, Primitive Elvish, Old Noldorin) " +
-			"using enquire_lexicon, get_word_details, get_derivations, and get_root_anchors, or read " +
-			"eldamo://word/{id} resources directly.",
+			"using enquire_lexicon, get_word_details, get_derivations, get_root_anchors, and get_etymology_graph, " +
+			"or read eldamo://word/{id} resources directly.",
 		Logger: slog.Default(),
 		// KeepAlive (JSON-RPC server->client ping) is intentionally omitted:
 		// StreamableHTTPHandler runs in Stateless mode, which rejects server-initiated
@@ -683,6 +772,20 @@ func createMCPServer() *mcp.Server {
 		},
 	}, getRootAnchorsHandler)
 
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_etymology_graph",
+		Title:       "Etymology Lineage Graph",
+		Description: "Build a multi-hop diachronic etymology DAG from one or more Eldamo page IDs, returning structured JSON and/or a semantic Graphviz DOT skeleton grouped by era and language (compatible with the bundled Mithlond theme).",
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Etymology Lineage Graph",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, getEtymologyGraphHandler)
+
 	if os.Getenv("ELVISH_TTS_URL") != "" {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "render_elvish_audio",
@@ -700,7 +803,7 @@ func createMCPServer() *mcp.Server {
 	}
 
 	// --- MCP Prompts ---
-	// Register the 3 linguistic workflow prompts so any MCP client can invoke them.
+	// Register the 4 linguistic workflow prompts so any MCP client can invoke them.
 	server.AddPrompt(&mcp.Prompt{
 		Name:        "tolkien-translation",
 		Title:       "Tolkien Elvish Translation",
@@ -784,6 +887,35 @@ func createMCPServer() *mcp.Server {
 		}
 		return &mcp.GetPromptResult{
 			Description: "Elvish Neologism Builder Workflow Prompt",
+			Messages: []*mcp.PromptMessage{
+				{
+					Role:    "user",
+					Content: &mcp.TextContent{Text: promptText},
+				},
+			},
+		}, nil
+	})
+
+	server.AddPrompt(&mcp.Prompt{
+		Name:        "etymology-diagram",
+		Title:       "Elvish Etymology & Morphology Diagram",
+		Description: "Builds a combined diachronic etymological DAG and synchronic morphological word-formation diagram using get_etymology_graph and semantic Graphviz DOT with the bundled Mithlond theme.",
+		Arguments: []*mcp.PromptArgument{
+			{Name: "word", Title: "Word or Neologism", Description: "The Elvish word, name, or neologism to chart (e.g., '*sailindië', 'Saelind', 'Elendil')", Required: true},
+			{Name: "language", Title: "Language", Description: "Optional target language ('quenya', 'sindarin', or 'both')"},
+		},
+	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		word := req.Params.Arguments["word"]
+		lang := req.Params.Arguments["language"]
+		promptText := etymologyDiagramSkillMD
+		if word != "" {
+			promptText += fmt.Sprintf("\n\nTarget word or neologism to diagram: %s", word)
+		}
+		if lang != "" {
+			promptText += fmt.Sprintf(" (Language: %s)", lang)
+		}
+		return &mcp.GetPromptResult{
+			Description: "Elvish Etymology & Morphology Diagram Workflow Prompt",
 			Messages: []*mcp.PromptMessage{
 				{
 					Role:    "user",
@@ -919,10 +1051,14 @@ func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.
 	if req.Params.Ref.Type == "ref/prompt" {
 		switch req.Params.Argument.Name {
 		case "language":
-			if req.Params.Ref.Name == "tolkien-translation" {
+			switch req.Params.Ref.Name {
+			case "tolkien-translation":
 				return filterPrefix([]string{"q", "s", "quenya", "sindarin"}), nil
+			case "etymology-diagram":
+				return filterPrefix([]string{"quenya", "sindarin", "both"}), nil
+			default:
+				return filterPrefix([]string{"quenya", "sindarin"}), nil
 			}
-			return filterPrefix([]string{"quenya", "sindarin"}), nil
 		case "gender":
 			if req.Params.Ref.Name == "tolkien-name-generator" {
 				return filterPrefix([]string{"masculine", "feminine", "place", "celestial"}), nil

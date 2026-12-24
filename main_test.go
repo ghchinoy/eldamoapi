@@ -102,8 +102,8 @@ func TestIntegrationServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to list prompts: %v", err)
 	}
-	if len(promptsResult.Prompts) != 3 {
-		t.Errorf("Expected 3 prompts, got %d", len(promptsResult.Prompts))
+	if len(promptsResult.Prompts) != 4 {
+		t.Errorf("Expected 4 prompts, got %d", len(promptsResult.Prompts))
 	}
 	getPromptRes, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
 		Name:      "tolkien-translation",
@@ -118,6 +118,21 @@ func TestIntegrationServer(t *testing.T) {
 	promptText := getPromptRes.Messages[0].Content.(*mcp.TextContent).Text
 	if !strings.Contains(promptText, "Text to translate: namarie") {
 		t.Errorf("Expected prompt text to contain input text, got: %s", promptText)
+	}
+
+	getDiagPromptRes, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "etymology-diagram",
+		Arguments: map[string]string{"word": "*sailindië", "language": "quenya"},
+	})
+	if err != nil {
+		t.Fatalf("Failed to get prompt 'etymology-diagram': %v", err)
+	}
+	if len(getDiagPromptRes.Messages) == 0 {
+		t.Fatal("Expected prompt message content for etymology-diagram, got empty")
+	}
+	diagPromptText := getDiagPromptRes.Messages[0].Content.(*mcp.TextContent).Text
+	if !strings.Contains(diagPromptText, "get_etymology_graph") || !strings.Contains(diagPromptText, "*sailindië") {
+		t.Errorf("Expected etymology-diagram prompt to reference get_etymology_graph and target word, got: %s", diagPromptText)
 	}
 
 	// 4. Test Resources (ListResources & ReadResource)
@@ -185,6 +200,34 @@ func TestIntegrationServer(t *testing.T) {
 	textDerivs := resDerivs.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(textDerivs, "ancestors") && !strings.Contains(textDerivs, "No ancestors found") {
 		t.Errorf("Unexpected get_derivations output: %s", textDerivs)
+	}
+
+	// 7. Test 'get_etymology_graph' on real embedded Eldamo entries (saila + indo)
+	resGraph, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "get_etymology_graph",
+		Arguments: map[string]any{
+			"ids":       []string{"662130851", "1583596137"},
+			"direction": "ancestors",
+			"max_depth": 3,
+			"format":    "both",
+			"title":     "Sapience · etymological backbone",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed to call get_etymology_graph: %v", err)
+	}
+	if len(resGraph.Content) == 0 {
+		t.Fatal("Expected get_etymology_graph response content, got empty")
+	}
+	textGraph := resGraph.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(textGraph, "digraph etymology_lineage") {
+		t.Errorf("Expected DOT output in get_etymology_graph response, got: %s", textGraph)
+	}
+	if !strings.Contains(textGraph, "SAY") || !strings.Contains(textGraph, "indō") {
+		t.Errorf("Expected resolved real ancestors (SAY, indō) in get_etymology_graph response, got: %s", textGraph)
+	}
+	if resGraph.StructuredContent == nil {
+		t.Error("Expected dual-emit StructuredContent for get_etymology_graph, got nil")
 	}
 }
 
@@ -858,6 +901,17 @@ func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
 	}
 	if len(langComp.Completion.Values) != 1 || langComp.Completion.Values[0] != "quenya" {
 		t.Errorf("cs.Complete(tolkien-translation, qu) = %v, want [quenya]", langComp.Completion.Values)
+	}
+
+	diagLangComp, err := cs.Complete(ctx, &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "etymology-diagram"},
+		Argument: mcp.CompleteParamsArgument{Name: "language", Value: "bo"},
+	})
+	if err != nil {
+		t.Fatalf("cs.Complete(etymology-diagram, bo) failed: %v", err)
+	}
+	if len(diagLangComp.Completion.Values) != 1 || diagLangComp.Completion.Values[0] != "both" {
+		t.Errorf("cs.Complete(etymology-diagram, bo) = %v, want [both]", diagLangComp.Completion.Values)
 	}
 
 	wordComp, err := cs.Complete(ctx, &mcp.CompleteParams{

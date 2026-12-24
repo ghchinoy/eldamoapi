@@ -20,3 +20,6 @@ var neologismSkillMD string
 
 //go:embed skills/tolkien-name-generator/SKILL.md
 var nameGenSkillMD string
+
+//go:embed skills/etymology-diagram/SKILL.md
+var etymologyDiagramSkillMD string

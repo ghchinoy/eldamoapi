@@ -107,3 +107,54 @@ func TestGetRootAnchors(t *testing.T) {
 		t.Errorf("Expected root anchor of '101' to be '105', got %v", anchors)
 	}
 }
+
+func TestDerivations_WordFormResolutionAndDisambiguation(t *testing.T) {
+	eldamoLike := []byte(`{"id":"1","word":"SAY","language":"mp","speech":"root","gloss":"know, understand"}
+{"id":"2","word":"saila","language":"q","speech":"adj","gloss":"wise","derivs":["SAY"],"refs":["saila"]}
+{"id":"3","word":"sael","language":"s","speech":"adj","gloss":"wise","derivs":["SAY"],"refs":["Sael","hael"]}
+{"id":"4","word":"Saelind","language":"s","speech":"fem-name","gloss":"Wise-heart","derivs":["sael"]}
+{"id":"5","word":"BEL","language":"pad","speech":"root","gloss":"friend (Adunaic)"}
+{"id":"6","word":"BEL","language":"p","speech":"root","gloss":"strong (Elvish)"}
+{"id":"7","word":"bêl-","language":"ad","speech":"vb","gloss":"to befriend","derivs":["BEL"]}
+{"id":"8","word":"bel-","language":"q","speech":"vb","gloss":"be strong","derivs":["BEL"]}
+{"id":"9","word":"en","language":"p","speech":"adv","gloss":"yonder"}
+{"id":"10","word":"en","language":"q","speech":"adv","gloss":"look","derivs":["en"]}
+`)
+
+	idx, err := NewIndex(eldamoLike)
+	if err != nil {
+		t.Fatalf("Failed to build index: %v", err)
+	}
+
+	// 1. Word-form derivs resolve to canonical ancestor IDs (and in the right direction)
+	anc := idx.GetDerivations("2", "ancestors")
+	if len(anc) != 1 || anc[0].ID != "1" {
+		t.Fatalf("Expected saila (2) ancestor to be SAY (1), got %+v", anc)
+	}
+	desc := idx.GetDerivations("1", "descendants")
+	if len(desc) != 2 {
+		t.Fatalf("Expected SAY (1) to have 2 direct descendants (saila, sael), got %d", len(desc))
+	}
+
+	// 2. Recursive root anchors work through resolved word-form chains (SAY -> sael -> Saelind)
+	anchors := idx.GetRootAnchors("1")
+	if len(anchors) != 1 || anchors[0].ID != "4" {
+		t.Fatalf("Expected SAY (1) root anchor to be Saelind (4), got %+v", anchors)
+	}
+
+	// 3. Language-era disambiguation: ad -> pad BEL (5), q -> p BEL (6)
+	adAnc := idx.GetDerivations("7", "ancestors")
+	if len(adAnc) != 1 || adAnc[0].ID != "5" {
+		t.Errorf("Expected Adûnaic bêl- (7) to resolve to pad BEL (5), got %+v", adAnc)
+	}
+	qAnc := idx.GetDerivations("8", "ancestors")
+	if len(qAnc) != 1 || qAnc[0].ID != "6" {
+		t.Errorf("Expected Quenya bel- (8) to resolve to p BEL (6), got %+v", qAnc)
+	}
+
+	// 4. Never self-loop on homonymous word forms: en(q, 10) -> en(p, 9)
+	enAnc := idx.GetDerivations("10", "ancestors")
+	if len(enAnc) != 1 || enAnc[0].ID != "9" {
+		t.Errorf("Expected Quenya en (10) to resolve to p en (9) without self-loop, got %+v", enAnc)
+	}
+}
