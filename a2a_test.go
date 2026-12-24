@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -401,23 +400,16 @@ func TestExecutorScopeRejection(t *testing.T) {
 
 func TestTranslateEnabled(t *testing.T) {
 	t.Run("false when env unset", func(t *testing.T) {
-		orig := os.Getenv("GEMINI_TRANSLATE_MODEL")
-		if err := os.Setenv("GEMINI_TRANSLATE_MODEL", ""); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = os.Setenv("GEMINI_TRANSLATE_MODEL", orig) }()
+		t.Setenv("GEMINI_TRANSLATE_MODEL", "")
 		if translateEnabled() {
-			t.Error("TranslateEnabled() should be false when GEMINI_TRANSLATE_MODEL is empty")
+			t.Errorf("translateEnabled with GEMINI_TRANSLATE_MODEL=%q = true, want false", "")
 		}
 	})
 	t.Run("true when env set", func(t *testing.T) {
-		orig := os.Getenv("GEMINI_TRANSLATE_MODEL")
-		if err := os.Setenv("GEMINI_TRANSLATE_MODEL", "gemini-test-model"); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = os.Setenv("GEMINI_TRANSLATE_MODEL", orig) }()
+		const model = "gemini-test-model"
+		t.Setenv("GEMINI_TRANSLATE_MODEL", model)
 		if !translateEnabled() {
-			t.Error("TranslateEnabled() should be true when GEMINI_TRANSLATE_MODEL is set")
+			t.Errorf("translateEnabled with GEMINI_TRANSLATE_MODEL=%q = false, want true", model)
 		}
 	})
 }

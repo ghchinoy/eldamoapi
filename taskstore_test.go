@@ -242,7 +242,7 @@ func ensureFirestoreForTest(t *testing.T) {
 	}
 	initFirebase()
 	if firestoreClient == nil {
-		t.Fatal("initFirebase() did not produce a Firestore client; check FIREBASE_PROJECT_ID / credentials")
+		t.Fatalf("initFirebase with FIREBASE_PROJECT_ID=%q left firestoreClient nil; check credentials", os.Getenv("FIREBASE_PROJECT_ID"))
 	}
 	t.Cleanup(func() {
 		if firestoreClient != nil {

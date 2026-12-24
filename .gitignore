@@ -27,6 +27,7 @@ eldamoapi
 opencode.json
 
 # Compiled admin CLI binary
+/eldamo-admin
 cmd/eldamo-admin/eldamo-admin
 
 # Beads / Dolt files (added by bd init)

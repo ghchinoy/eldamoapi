@@ -116,51 +116,53 @@ func TestLocalLLMConfigHelpers(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
 		t.Setenv("LOCAL_LLM_BASE_URL", "")
 		if localLLMEnabled() {
-			t.Error("expected localLLMEnabled() to be false when unset")
+			t.Errorf("localLLMEnabled with LOCAL_LLM_BASE_URL=%q = true, want false", "")
 		}
 	})
 	t.Run("enabled when base URL set", func(t *testing.T) {
-		t.Setenv("LOCAL_LLM_BASE_URL", "http://localhost:8080")
+		const wantURL = "http://localhost:8080"
+		t.Setenv("LOCAL_LLM_BASE_URL", wantURL)
 		if !localLLMEnabled() {
-			t.Error("expected localLLMEnabled() to be true when set")
+			t.Errorf("localLLMEnabled with LOCAL_LLM_BASE_URL=%q = false, want true", wantURL)
 		}
-		if got := localLLMBaseURL(); got != "http://localhost:8080" {
-			t.Errorf("localLLMBaseURL() = %q, want %q", got, "http://localhost:8080")
+		if got := localLLMBaseURL(); got != wantURL {
+			t.Errorf("localLLMBaseURL with LOCAL_LLM_BASE_URL=%q = %q, want %q", wantURL, got, wantURL)
 		}
 	})
 	t.Run("model name defaults", func(t *testing.T) {
 		t.Setenv("LOCAL_LLM_MODEL", "")
 		if got := localLLMModelName(); got != "local-model" {
-			t.Errorf("localLLMModelName() default = %q, want %q", got, "local-model")
+			t.Errorf("localLLMModelName with LOCAL_LLM_MODEL=%q = %q, want %q", "", got, "local-model")
 		}
-		t.Setenv("LOCAL_LLM_MODEL", "eldamo-gemma-q4_k_m")
-		if got := localLLMModelName(); got != "eldamo-gemma-q4_k_m" {
-			t.Errorf("localLLMModelName() = %q, want %q", got, "eldamo-gemma-q4_k_m")
+		const wantModel = "eldamo-gemma-q4_k_m"
+		t.Setenv("LOCAL_LLM_MODEL", wantModel)
+		if got := localLLMModelName(); got != wantModel {
+			t.Errorf("localLLMModelName with LOCAL_LLM_MODEL=%q = %q, want %q", wantModel, got, wantModel)
 		}
 	})
 	t.Run("runtime label defaults", func(t *testing.T) {
 		t.Setenv("LOCAL_LLM_RUNTIME", "")
 		if got := localLLMRuntime(); got != "local" {
-			t.Errorf("localLLMRuntime() default = %q, want %q", got, "local")
+			t.Errorf("localLLMRuntime with LOCAL_LLM_RUNTIME=%q = %q, want %q", "", got, "local")
 		}
 		t.Setenv("LOCAL_LLM_RUNTIME", "mlx")
 		if got := localLLMRuntime(); got != "mlx" {
-			t.Errorf("localLLMRuntime() = %q, want %q", got, "mlx")
+			t.Errorf("localLLMRuntime with LOCAL_LLM_RUNTIME=%q = %q, want %q", "mlx", got, "mlx")
 		}
 	})
 	t.Run("max tokens defaults and parses override", func(t *testing.T) {
 		t.Setenv("LOCAL_LLM_MAX_TOKENS", "")
 		if got := localLLMMaxTokens(); got != localLLMDefaultMaxTokens {
-			t.Errorf("localLLMMaxTokens() default = %d, want %d", got, localLLMDefaultMaxTokens)
+			t.Errorf("localLLMMaxTokens with LOCAL_LLM_MAX_TOKENS=%q = %d, want %d", "", got, localLLMDefaultMaxTokens)
 		}
 		t.Setenv("LOCAL_LLM_MAX_TOKENS", "2048")
 		if got := localLLMMaxTokens(); got != 2048 {
-			t.Errorf("localLLMMaxTokens() = %d, want 2048", got)
+			t.Errorf("localLLMMaxTokens with LOCAL_LLM_MAX_TOKENS=%q = %d, want 2048", "2048", got)
 		}
 		t.Run("invalid value falls back to default", func(t *testing.T) {
 			t.Setenv("LOCAL_LLM_MAX_TOKENS", "not-a-number")
 			if got := localLLMMaxTokens(); got != localLLMDefaultMaxTokens {
-				t.Errorf("localLLMMaxTokens() with invalid value = %d, want default %d", got, localLLMDefaultMaxTokens)
+				t.Errorf("localLLMMaxTokens with LOCAL_LLM_MAX_TOKENS=%q = %d, want %d", "not-a-number", got, localLLMDefaultMaxTokens)
 			}
 		})
 	})
