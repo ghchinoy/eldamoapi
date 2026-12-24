@@ -14,6 +14,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/ghchinoy/eldamoapi/internal/skills"
+	"github.com/ghchinoy/mcpkit/authutil"
 	"google.golang.org/genai"
 )
 
@@ -520,19 +521,20 @@ func (e *extendedCardProducer) ExtendedCard(ctx context.Context, _ *a2a.GetExten
 	return buildExtendedAgentCard(baseURL), nil
 }
 
-// requestBaseURL derives the public scheme://host for the current request,
-// mirroring the logic in handleOAuthDiscovery so AgentCard URLs are correct
-// both locally and behind the Cloud Run / GFE proxy.
+// requestBaseURL derives the public scheme://host for the current request via
+// mcpkit/authutil, defaulting non-loopback hosts to https when PUBLIC_BASE_URL
+// and X-Forwarded-Proto are unset (preserving Cloud Run & httptest behavior).
 func requestBaseURL(r *http.Request) string {
-	scheme := "https"
-	if r.TLS == nil && (strings.HasPrefix(r.Host, "localhost:") || strings.HasPrefix(r.Host, "127.0.0.1:")) {
-		scheme = "http"
+	publicBaseURL := os.Getenv("PUBLIC_BASE_URL")
+	base := authutil.RequestBaseURL(r, publicBaseURL)
+	if strings.HasPrefix(base, "http://") && strings.TrimSpace(publicBaseURL) == "" {
+		host := strings.TrimPrefix(base, "http://")
+		if !strings.HasPrefix(host, "localhost:") && !strings.HasPrefix(host, "127.0.0.1:") &&
+			host != "localhost" && host != "127.0.0.1" && !strings.HasPrefix(host, "[::1]") {
+			base = "https://" + host
+		}
 	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	return scheme + "://" + host
+	return base
 }
 
 // handleAgentCard serves the public, unauthenticated A2A AgentCard at the

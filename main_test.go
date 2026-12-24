@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +13,8 @@ import (
 
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
+	"github.com/ghchinoy/mcpkit/telemetry"
+	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -31,26 +32,23 @@ func TestIntegrationServer(t *testing.T) {
 	// Create MCP server via shared initializer
 	server := createMCPServer()
 
-	// Setup multiplexed handler
-	handler := NewMcpMultiplexerHandler(func(*http.Request) *mcp.Server { return server })
-
-	// Wrap handler with logging/SSE headers middleware
-	sseHandler := sseLoggingMiddleware(handler)
+	// Setup multiplexed handler via mcpkit/transport
+	handler := transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil)
 
 	// Spin up test server
 	testMux := http.NewServeMux()
-	testMux.Handle("/sse", sseHandler)
+	testMux.Handle("/sse", handler)
 	ts := httptest.NewServer(testMux)
 	defer ts.Close()
 
 	ctx := context.Background()
 
 	// Connect client to server directly (unprotected during OAuth transition)
-	transport := &mcp.SSEClientTransport{
+	clientTransport := &mcp.SSEClientTransport{
 		Endpoint: ts.URL + "/sse",
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
-	cs, err := client.Connect(ctx, transport, nil)
+	cs, err := client.Connect(ctx, clientTransport, nil)
 	if err != nil {
 		t.Fatalf("Failed to connect: %v", err)
 	}
@@ -232,129 +230,30 @@ func TestIntegrationServer(t *testing.T) {
 }
 
 func TestMcpMultiplexerRouting(t *testing.T) {
-	sseCalled := false
-	streamableCalled := false
+	server := createMCPServer()
+	mux := transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil)
 
-	dummySSE := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sseCalled = true
-		w.WriteHeader(http.StatusOK)
-	})
-	dummyStreamable := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		streamableCalled = true
-		w.WriteHeader(http.StatusOK)
-	})
-
-	mux := &McpMultiplexerHandler{
-		sseHandler:        dummySSE,
-		streamableHandler: dummyStreamable,
-	}
-
-	resetCalls := func() {
-		sseCalled = false
-		streamableCalled = false
-	}
-
-	// Case 1: Standard SSE GET request
-	resetCalls()
-	req := httptest.NewRequest("GET", "/sse", nil)
+	// Bare POST with X-Mcp-Force-Sse must still route to StreamableHTTPHandler (not legacy SSE 400).
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"agy","version":"1.0.0"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/sse", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Mcp-Force-Sse", "true")
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
-	if !sseCalled || streamableCalled {
-		t.Errorf("Expected GET /sse to route to SSEHandler")
+	if w.Code != http.StatusOK {
+		t.Errorf("POST /sse with X-Mcp-Force-Sse = %d, want 200 (body: %s)", w.Code, w.Body.String())
 	}
 
-	// Case 2: Standard SSE POST request with sessionid
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse?sessionid=123", nil)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if !sseCalled || streamableCalled {
-		t.Errorf("Expected POST /sse?sessionid=123 to route to SSEHandler")
-	}
-
-	// Case 2b: Standard SSE POST request with camelCase sessionId
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse?sessionId=123", nil)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if !sseCalled || streamableCalled {
-		t.Errorf("Expected POST /sse?sessionId=123 to route to SSEHandler")
-	}
-
-	// Case 3: Streamable HTTP handshake POST without sessionid
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse", nil)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if sseCalled || !streamableCalled {
-		t.Errorf("Expected POST /sse (no query) to route to StreamableHTTPHandler")
-	}
-
-	// Case 4: Streamable HTTP DELETE request
-	resetCalls()
-	req = httptest.NewRequest("DELETE", "/sse", nil)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if sseCalled || !streamableCalled {
-		t.Errorf("Expected DELETE /sse to route to StreamableHTTPHandler")
-	}
-
-	// Case 5: Streamable HTTP request with Mcp-Session-Id header
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse", nil)
-	req.Header.Set("Mcp-Session-Id", "abc-xyz")
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if sseCalled || !streamableCalled {
-		t.Errorf("Expected request with Mcp-Session-Id header to route to StreamableHTTPHandler")
-	}
-
-	// Case 6: X-Mcp-Force-Sse on GET routes to SSEHandler (the header's intended use:
-	// forcing the long-lived streaming connection off Cloud Run/GFE buffering).
-	resetCalls()
-	req = httptest.NewRequest("GET", "/sse", nil)
-	req.Header.Set("X-Mcp-Force-Sse", "true")
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if !sseCalled || streamableCalled {
-		t.Errorf("Expected GET /sse with X-Mcp-Force-Sse to route to SSEHandler")
-	}
-
-	// Case 7: X-Mcp-Force-Sse on a bare POST (Streamable-HTTP "initialize" handshake,
-	// no prior GET/session) must NOT be forced onto SSEHandler — the legacy SSE
-	// handler requires a session established by a prior GET and would 400 this
-	// request. Regression test for the "sending initialize: Bad Request" bug hit by
-	// Streamable-HTTP-only clients (e.g. Antigravity CLI/agy) that attach this header
-	// unconditionally to every request.
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse", nil)
-	req.Header.Set("X-Mcp-Force-Sse", "true")
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if sseCalled || !streamableCalled {
-		t.Errorf("Expected POST /sse with X-Mcp-Force-Sse (no session) to route to StreamableHTTPHandler")
-	}
-
-	// Case 8: X-Mcp-Force-Sse on DELETE must also fall through to StreamableHTTPHandler.
-	resetCalls()
-	req = httptest.NewRequest("DELETE", "/sse", nil)
-	req.Header.Set("X-Mcp-Force-Sse", "true")
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if sseCalled || !streamableCalled {
-		t.Errorf("Expected DELETE /sse with X-Mcp-Force-Sse to route to StreamableHTTPHandler")
-	}
-
-	// Case 9: X-Mcp-Force-Sse on a legacy-SSE POST (with sessionid) should still work
-	// exactly as an unadorned legacy request would (SSEHandler), i.e. the header is a
-	// no-op here rather than a behavior change.
-	resetCalls()
-	req = httptest.NewRequest("POST", "/sse?sessionid=123", nil)
-	req.Header.Set("X-Mcp-Force-Sse", "true")
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if !sseCalled || streamableCalled {
-		t.Errorf("Expected POST /sse?sessionid=123 with X-Mcp-Force-Sse to route to SSEHandler")
+	// GET sets X-Accel-Buffering: no for reverse-proxy SSE streams.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel immediately so legacy SSE stream exits without blocking
+	getReq := httptest.NewRequest(http.MethodGet, "/sse", nil).WithContext(ctx)
+	getReq.Header.Set("X-Mcp-Force-Sse", "true")
+	gw := httptest.NewRecorder()
+	mux.ServeHTTP(gw, getReq)
+	if got := gw.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Errorf("GET /sse X-Accel-Buffering = %q, want %q", got, "no")
 	}
 }
 
@@ -471,56 +370,112 @@ func TestOAuthDiscovery(t *testing.T) {
 	}
 }
 
-func TestLogMCPMethod(t *testing.T) {
-	t.Run("logs method and tool name while preserving full POST body", func(t *testing.T) {
-		var logBuf bytes.Buffer
-		origWriter := log.Writer()
-		log.SetOutput(&logBuf)
-		t.Cleanup(func() { log.SetOutput(origWriter) })
+func TestMCPTelemetryMiddleware_ClaimsAndCloudLogging(t *testing.T) {
+	rawBytes, err := data.GetJSONL()
+	if err != nil {
+		t.Fatalf("data.GetJSONL() failed: %v", err)
+	}
+	lexiconIndex, err = index.NewIndex(rawBytes)
+	if err != nil {
+		t.Fatalf("index.NewIndex() failed: %v", err)
+	}
 
-		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"enquire_lexicon","arguments":{"query":"star"}}}`
-		var gotBody string
-		handler := logMCPMethod(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			b, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatalf("downstream ReadAll failed: %v", err)
-			}
-			gotBody = string(b)
-			w.WriteHeader(http.StatusOK)
-		}))
+	var logBuf bytes.Buffer
+	testLogger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo)
+	origLogger := slog.Default()
+	slog.SetDefault(testLogger)
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
 
-		req := httptest.NewRequest(http.MethodPost, "/sse", strings.NewReader(payload))
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
+	server := createMCPServer()
+	mux := transport.NewMultiplexer(
+		func(*http.Request) *mcp.Server { return server },
+		&transport.MultiplexerOptions{
+			Logger:           testLogger,
+			TrustedProxyHops: 1,
+			TraceProjectID:   "test-proj",
+		},
+	)
 
-		if gotBody != payload {
-			t.Errorf("logMCPMethod downstream body = %q, want %q", gotBody, payload)
+	testUser := &User{UID: "user-42", Scopes: []string{"lexicon:read"}}
+	validToken, err := generateJWT(testUser, "https://client.example/meta.json", "https://candir.mithlond.com", time.Hour, "access")
+	if err != nil {
+		t.Fatalf("generateJWT failed: %v", err)
+	}
+
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"enquire_lexicon","arguments":{"query":"star"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+validToken)
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "tools/call")
+	req.Header.Set("Mcp-Name", "enquire_lexicon")
+	req.Header.Set("X-Cloud-Trace-Context", "0123456789abcdef0123456789abcdef/1;o=1")
+	req.Header.Set("X-Forwarded-For", "198.51.100.9")
+
+	w := httptest.NewRecorder()
+	oauthMiddleware(mux).ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /mcp = %d, want 200 (body: %s)", w.Code, w.Body.String())
+	}
+
+	// Find the canonical mcp_request_completed JSON log line.
+	var found map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(logBuf.String()), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["event"] == "mcp_request_completed" {
+			found = entry
+			break
 		}
-		if !strings.Contains(logBuf.String(), "[mcp] tools/call enquire_lexicon") {
-			t.Errorf("logMCPMethod log = %q, want substring %q", logBuf.String(), "[mcp] tools/call enquire_lexicon")
-		}
-	})
+	}
+	if found == nil {
+		t.Fatalf("expected mcp_request_completed event in Cloud Logging JSON output, got:\n%s", logBuf.String())
+	}
+	if found["severity"] != "INFO" {
+		t.Errorf("severity = %v, want INFO", found["severity"])
+	}
+	if found["method"] != "tools/call" || found["tool"] != "enquire_lexicon" {
+		t.Errorf("method/tool = %v/%v, want tools/call/enquire_lexicon", found["method"], found["tool"])
+	}
+	if found["sub"] != "user-42" || found["client_id"] != "https://client.example/meta.json" {
+		t.Errorf("sub/client_id = %v/%v, want user-42 / https://client.example/meta.json", found["sub"], found["client_id"])
+	}
+	if found["transport"] != telemetry.TransportStreamableHTTP {
+		t.Errorf("transport = %v, want %s", found["transport"], telemetry.TransportStreamableHTTP)
+	}
+	if found["protocol_version"] != "2026-07-28" {
+		t.Errorf("protocol_version = %v, want 2026-07-28", found["protocol_version"])
+	}
+	if found["logging.googleapis.com/trace"] != "projects/test-proj/traces/0123456789abcdef0123456789abcdef" {
+		t.Errorf("trace = %v, want projects/test-proj/traces/0123456789abcdef0123456789abcdef", found["logging.googleapis.com/trace"])
+	}
+}
 
-	t.Run("preserves POST body larger than peek limit", func(t *testing.T) {
-		largePayload := `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"pad":"` + strings.Repeat("a", mcpMethodPeekLimit+512) + `"}}`
-		var gotBody string
-		handler := logMCPMethod(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			b, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatalf("downstream ReadAll failed: %v", err)
-			}
-			gotBody = string(b)
-			w.WriteHeader(http.StatusOK)
-		}))
+func TestOAuthMiddleware_RedactsAuthorizationHeaderOnInvalidToken(t *testing.T) {
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
 
-		req := httptest.NewRequest(http.MethodPost, "/sse", strings.NewReader(largePayload))
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
+	const secretToken = "super-secret-invalid-bearer-token-xyz"
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+secretToken)
+	w := httptest.NewRecorder()
 
-		if gotBody != largePayload {
-			t.Errorf("logMCPMethod large body len = %d, want %d", len(gotBody), len(largePayload))
-		}
-	})
+	oauthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+	out := logBuf.String()
+	if strings.Contains(out, secretToken) {
+		t.Errorf("invalid-token log leaked Authorization bearer token:\n%s", out)
+	}
+	if !strings.Contains(out, `"event":"oauth_rejected"`) {
+		t.Errorf("expected structured oauth_rejected event in logs, got:\n%s", out)
+	}
 }
 
 func TestProtectedResourceMetadata(t *testing.T) {
@@ -630,12 +585,6 @@ func TestSSRFBlocking(t *testing.T) {
 }
 
 func TestCIMDParsing(t *testing.T) {
-	// Temporarily allow local IPs for mock server testing
-	allowLocalIPs = true
-	defer func() {
-		allowLocalIPs = false
-	}()
-
 	// Start a local mock server that returns client metadata
 	mockMeta := ClientIDMetadata{
 		ClientID:     "http://localhost:9999/metadata.json", // IsLocal allows http
@@ -650,6 +599,11 @@ func TestCIMDParsing(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(mockMeta)
 	}))
 	defer ts.Close()
+
+	// Inject test HTTP client cleanly instead of toggling a global SSRF flag.
+	origClient := cimdHTTPClient
+	cimdHTTPClient = ts.Client()
+	t.Cleanup(func() { cimdHTTPClient = origClient })
 
 	// Fetch and validate
 	meta, err := FetchAndValidateCIMD(context.Background(), ts.URL+"/metadata.json")
@@ -771,11 +725,10 @@ func TestStreamableHTTPStateless_StaleSessionID(t *testing.T) {
 	}
 
 	server := createMCPServer()
-	handler := NewMcpMultiplexerHandler(func(*http.Request) *mcp.Server { return server })
-	sseHandler := sseLoggingMiddleware(handler)
+	handler := transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil)
 
 	testMux := http.NewServeMux()
-	testMux.Handle("/sse", sseHandler)
+	testMux.Handle("/sse", handler)
 	ts := httptest.NewServer(testMux)
 	defer ts.Close()
 
@@ -833,7 +786,7 @@ func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
 	}
 
 	server := createMCPServer()
-	handler := NewMcpMultiplexerHandler(func(*http.Request) *mcp.Server { return server })
+	handler := transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil)
 
 	testMux := http.NewServeMux()
 	testMux.Handle("/mcp", handler)
@@ -841,14 +794,14 @@ func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
 	defer ts.Close()
 
 	ctx := t.Context()
-	transport := &mcp.StreamableClientTransport{
+	clientTransport := &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
 		DisableStandaloneSSE: true,
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "eldamo-streamable-test", Version: "1.0.0"}, nil)
-	cs, err := client.Connect(ctx, transport, nil)
+	cs, err := client.Connect(ctx, clientTransport, nil)
 	if err != nil {
-		t.Fatalf("client.Connect(%q) failed: %v", transport.Endpoint, err)
+		t.Fatalf("client.Connect(%q) failed: %v", clientTransport.Endpoint, err)
 	}
 	defer func() { _ = cs.Close() }()
 

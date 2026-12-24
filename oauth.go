@@ -8,8 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"net"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,8 +21,10 @@ import (
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
+	"github.com/ghchinoy/mcpkit/authutil"
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 var (
@@ -116,51 +119,15 @@ func initFirebase() {
 	log.Printf("Successfully initialized Firebase Auth and Firestore database %q on project %q.", databaseID, projectID)
 }
 
-var allowLocalIPs = false
+var (
+	cimdHTTPClient   = netsec.SafeHTTPClient()
+	trustedProxyHops int
+)
 
-// SafeHTTPClient returns an http.Client equipped with a custom dialer that blocks internal/private IP ranges (SSRF protection).
+// SafeHTTPClient returns an http.Client equipped with mcpkit/netsec's SSRF-safe
+// dialer that blocks private, loopback, link-local, multicast, and unspecified IPs.
 func SafeHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-
-				// 1. Resolve host to IP addresses
-				ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-				if err != nil {
-					return nil, err
-				}
-
-				// 2. Block connection if any resolved IP belongs to a private, loopback, or local-link network
-				if !allowLocalIPs {
-					for _, ip := range ips {
-						if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
-							return nil, fmt.Errorf("connection to private/loopback IP blocked: %s", ip)
-						}
-					}
-				}
-
-				// 3. Establish TCP connection safely
-				dialer := net.Dialer{
-					Timeout: 3 * time.Second,
-				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
-			},
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			if req.URL.Scheme != "https" {
-				return fmt.Errorf("redirect to non-HTTPS scheme blocked: %s", req.URL.Scheme)
-			}
-			return nil
-		},
-	}
+	return netsec.SafeHTTPClient()
 }
 
 type ClientIDMetadata struct {
@@ -191,7 +158,10 @@ func FetchAndValidateCIMD(ctx context.Context, clientIDUrl string) (*ClientIDMet
 	}
 	cacheBusterURL := fmt.Sprintf("%s%s_cb=%d", clientIDUrl, cacheSep, time.Now().UnixNano())
 
-	client := SafeHTTPClient()
+	client := cimdHTTPClient
+	if client == nil {
+		client = netsec.SafeHTTPClient()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cacheBusterURL, nil)
 	if err != nil {
 		return nil, err
@@ -215,7 +185,7 @@ func FetchAndValidateCIMD(ctx context.Context, clientIDUrl string) (*ClientIDMet
 	}
 
 	var meta ClientIDMetadata
-	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, authutil.MaxCIMDResponseBytes)).Decode(&meta); err != nil {
 		return nil, fmt.Errorf("failed to parse metadata JSON: %w", err)
 	}
 
@@ -277,20 +247,13 @@ type ClientRegistrationResponse struct {
 	Scope                   string   `json:"scope,omitempty"`
 }
 
-// validateRedirectURIForRegistration enforces https, or http on a loopback host
-// (RFC 8252), for a dynamically-registered redirect URI.
+// validateRedirectURIForRegistration enforces https, loopback http, or safe
+// RFC 8252 custom schemes via mcpkit/authutil for dynamically-registered URIs.
 func validateRedirectURIForRegistration(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("invalid redirect_uri %q: %w", raw, err)
+	if !authutil.IsValidRedirectURIFormat(raw) {
+		return fmt.Errorf("redirect_uri %q must be https, loopback http, or a valid RFC 8252 custom scheme", raw)
 	}
-	if u.Scheme == "https" {
-		return nil
-	}
-	if u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1") {
-		return nil
-	}
-	return fmt.Errorf("redirect_uri %q must be https or http on a loopback host", raw)
+	return nil
 }
 
 // buildClientRegistration validates an RFC 7591 request and produces the public
@@ -340,86 +303,36 @@ func buildClientRegistration(req *ClientRegistrationRequest) (*ClientRegistratio
 	}, nil
 }
 
+const (
+	dcrClientTTL = 90 * 24 * time.Hour
+)
+
+var lookupUser = getUser
+
+// newDCRHandler wraps handleClientRegistration with mcpkit/netsec's bounded
+// per-IP token-bucket rate limiter and OAuth request body-size cap.
+func newDCRHandler(limiter *netsec.IPRateLimiter, hops int, logger *slog.Logger) http.Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return limiter.Middleware("dcr", 60,
+		netsec.WithTrustedProxyHops(hops),
+		netsec.WithOnRateLimited(func(r *http.Request, bucket, remoteIP string) {
+			telemetry.RequestLogger(r,
+				telemetry.WithBaseLogger(logger),
+				telemetry.WithTrustedProxyHops(hops),
+			).Warn("DCR rate limit exceeded",
+				"event", "rate_limited",
+				"bucket", bucket,
+				"remoteIP", remoteIP,
+			)
+		}),
+	)(netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)(http.HandlerFunc(handleClientRegistration)))
+}
+
 // handleClientRegistration implements RFC 7591 Dynamic Client Registration for
 // public/PKCE clients (e.g. Gemini Spark). It issues an opaque client_id with no
 // secret and persists the client's redirect_uris so the authorize flow can
-const (
-	dcrRateLimitWindow = time.Hour
-	dcrRateLimitMax    = 10
-	dcrClientTTL       = 90 * 24 * time.Hour
-)
-
-// ipRateLimiter tracks a bounded per-IP sliding window for unauthenticated
-// endpoints like RFC 7591 Dynamic Client Registration.
-type ipRateLimiter struct {
-	mu     sync.Mutex
-	hits   map[string][]time.Time
-	window time.Duration
-	limit  int
-}
-
-func newIPRateLimiter(window time.Duration, limit int) *ipRateLimiter {
-	return &ipRateLimiter{
-		hits:   make(map[string][]time.Time),
-		window: window,
-		limit:  limit,
-	}
-}
-
-func (l *ipRateLimiter) allow(ip string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	cutoff := now.Add(-l.window)
-
-	// Periodically sweep expired keys to keep map size bounded.
-	if len(l.hits) > 1000 {
-		for k, timestamps := range l.hits {
-			if len(timestamps) == 0 || !timestamps[len(timestamps)-1].After(cutoff) {
-				delete(l.hits, k)
-			}
-		}
-	}
-
-	recent := l.hits[ip][:0]
-	for _, ts := range l.hits[ip] {
-		if ts.After(cutoff) {
-			recent = append(recent, ts)
-		}
-	}
-	if len(recent) >= l.limit {
-		l.hits[ip] = recent
-		return false
-	}
-	l.hits[ip] = append(recent, now)
-	return true
-}
-
-func (l *ipRateLimiter) reset() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.hits = make(map[string][]time.Time)
-}
-
-var (
-	dcrRateLimiter = newIPRateLimiter(dcrRateLimitWindow, dcrRateLimitMax)
-	lookupUser     = getUser
-)
-
-func clientIPFromRequest(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if ip := strings.TrimSpace(first); ip != "" {
-			return ip
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return r.RemoteAddr
-}
-
 // validate them — the DCR analogue of fetching a CIMD document. Registration is
 // open (unauthenticated) per RFC 7591; abuse is bounded by per-IP rate limiting,
 // strict redirect_uri validation, a 90-day TTL, and the public-client-only policy.
@@ -430,18 +343,6 @@ func handleClientRegistration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-
-	clientIP := clientIPFromRequest(r)
-	if !dcrRateLimiter.allow(clientIP, time.Now()) {
-		log.Printf("[DCR] Rate limit exceeded for IP %q", clientIP)
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(dcrRateLimitWindow.Seconds())))
-		w.WriteHeader(http.StatusTooManyRequests)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":             "too_many_requests",
-			"error_description": "Client registration rate limit exceeded; try again later",
-		})
-		return
-	}
 
 	var req ClientRegistrationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -546,37 +447,6 @@ type AuthCallbackPayload struct {
 	CodeChallenge string `json:"code_challenge,omitempty"`
 }
 
-// compareRedirectURIs checks if the requested URI matches an allowed URI.
-// For localhost/loopback redirect URIs, it compares them ignoring the port number (RFC 8252 compliant).
-func compareRedirectURIs(requested, allowed string) bool {
-	if requested == allowed {
-		return true
-	}
-
-	reqURL, err := url.Parse(requested)
-	if err != nil {
-		return false
-	}
-	allURL, err := url.Parse(allowed)
-	if err != nil {
-		return false
-	}
-
-	// If both are loopback, we compare scheme, path, and host, but ignore port
-	isReqLoopback := reqURL.Hostname() == "localhost" || reqURL.Hostname() == "127.0.0.1"
-	isAllLoopback := allURL.Hostname() == "localhost" || allURL.Hostname() == "127.0.0.1"
-
-	if isReqLoopback && isAllLoopback {
-		return reqURL.Scheme == allURL.Scheme &&
-			reqURL.Path == allURL.Path &&
-			(reqURL.Hostname() == allURL.Hostname() ||
-				(reqURL.Hostname() == "localhost" && allURL.Hostname() == "127.0.0.1") ||
-				(reqURL.Hostname() == "127.0.0.1" && allURL.Hostname() == "localhost"))
-	}
-
-	return false
-}
-
 // handleAuthCallback handles secure user authentication callback from the frontend SPA.
 func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -647,15 +517,8 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Confirm requested Redirect URI is explicitly authorized in CIMD
-	isRedirectAllowed := false
-	for _, uri := range clientMeta.RedirectURIs {
-		if compareRedirectURIs(payload.RedirectURI, uri) {
-			isRedirectAllowed = true
-			break
-		}
-	}
-	if !isRedirectAllowed {
+	// 3. Confirm requested Redirect URI is explicitly authorized (RFC 8252 loopback port-agnostic)
+	if !authutil.ClientAllowsRedirectURI(clientMeta.RedirectURIs, payload.RedirectURI) {
 		log.Printf("[OAuth] Redirect URI %q not authorized for client %q", payload.RedirectURI, payload.ClientID)
 		http.Error(w, "Unauthorized redirect URI", http.StatusForbidden)
 		return
@@ -1144,11 +1007,16 @@ func oauthMiddleware(next http.Handler) http.Handler {
 		})
 
 		if err != nil || !token.Valid {
-			// A token was present but failed validation — this is worth
-			// inspecting. Log full headers to help diagnose key mismatches,
-			// clock skew, or unexpected signing methods.
-			log.Printf("[Auth] Rejected request %s %s: Invalid or expired token: %v", r.Method, r.URL.Path, err)
-			log.Printf("[Auth] Debug Headers for %s %s: %+v", r.Method, r.URL.Path, r.Header)
+			// A token was present but failed validation — log structured, redacted
+			// diagnostics without dumping raw Authorization/Cookie headers.
+			telemetry.RequestLogger(r, telemetry.WithTrustedProxyHops(trustedProxyHops)).Warn("oauth rejected: invalid or expired token",
+				"event", "oauth_rejected",
+				"reason", "invalid_token",
+				"method", r.Method,
+				"has_auth_header", authHeader != "",
+				"user_agent", r.UserAgent(),
+				"error", err,
+			)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("WWW-Authenticate", fmt.Sprintf(
 				`Bearer realm="Mithlond", error="invalid_token", error_description="The provided access token is invalid or expired", resource_metadata="%s/.well-known/oauth-protected-resource"`,
@@ -1202,21 +1070,20 @@ func oauthMiddleware(next http.Handler) http.Handler {
 		// Existing tokens without an aud claim remain accepted for backward compatibility.
 		if audClaims, err := claims.GetAudience(); err == nil && len(audClaims) > 0 {
 			baseURL := requestBaseURL(r)
-			allowedResources := []string{
-				baseURL + "/mcp",
-				baseURL + "/sse",
-				baseURL + a2aBasePath,
+			if !authutil.MatchesAnyResource(audClaims,
+				baseURL+"/mcp",
+				baseURL+"/sse",
+				baseURL+a2aBasePath,
 				baseURL,
-			}
-			matched := false
-			for _, res := range allowedResources {
-				if oauthex.MatchesResource(audClaims, res) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				log.Printf("[Auth] Rejected request %s %s for sub=%s: token audience %v does not match %q", r.Method, r.URL.Path, sub, audClaims, baseURL)
+			) {
+				telemetry.RequestLogger(r, telemetry.WithTrustedProxyHops(trustedProxyHops)).Warn("oauth rejected: token audience mismatch",
+					"event", "oauth_rejected",
+					"reason", "audience_mismatch",
+					"method", r.Method,
+					"sub", sub,
+					"audience", audClaims,
+					"expected_base_url", baseURL,
+				)
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
 					`Bearer realm="Mithlond", error="invalid_token", error_description="Token audience does not match this resource", resource_metadata="%s/.well-known/oauth-protected-resource"`,

@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ghchinoy/mcpkit/netsec"
 )
 
 // TestBuildClientRegistration exercises the pure RFC 7591 validation/build logic
@@ -72,19 +76,23 @@ func TestBuildClientRegistration(t *testing.T) {
 	})
 }
 
-// TestHandleClientRegistration exercises the HTTP handler. firestoreClient is nil
-// under test, so the handler skips persistence and still returns a registration.
+// TestHandleClientRegistration exercises the HTTP handler wrapped with
+// mcpkit/netsec's bounded rate limiter and body-size guard. firestoreClient is
+// nil under test, so the handler skips persistence and still returns a registration.
 func TestHandleClientRegistration(t *testing.T) {
-	dcrRateLimiter.reset()
-	t.Cleanup(dcrRateLimiter.reset)
+	newTestHandler := func(burst float64, hops int) http.Handler {
+		limiter := netsec.NewIPRateLimiter(10.0/3600.0, burst, netsec.DefaultMaxRateLimitEntries)
+		return newDCRHandler(limiter, hops, slog.Default())
+	}
 
 	t.Run("valid registration returns 201 and no secret", func(t *testing.T) {
+		h := newTestHandler(5, 0)
 		body := `{"redirect_uris":["https://spark.example/callback"],"client_name":"Spark"}`
 		req := httptest.NewRequest("POST", "/api/oauth/register", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 
-		handleClientRegistration(w, req)
+		h.ServeHTTP(w, req)
 
 		if w.Code != http.StatusCreated {
 			t.Fatalf("expected 201 Created, got %d (body: %s)", w.Code, w.Body.String())
@@ -103,59 +111,63 @@ func TestHandleClientRegistration(t *testing.T) {
 	})
 
 	t.Run("missing redirect_uris returns 400", func(t *testing.T) {
+		h := newTestHandler(5, 0)
 		req := httptest.NewRequest("POST", "/api/oauth/register", strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
-		handleClientRegistration(w, req)
+		h.ServeHTTP(w, req)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400, got %d", w.Code)
 		}
 	})
 
 	t.Run("non-POST returns 405", func(t *testing.T) {
+		h := newTestHandler(5, 0)
 		req := httptest.NewRequest("GET", "/api/oauth/register", nil)
 		w := httptest.NewRecorder()
-		handleClientRegistration(w, req)
+		h.ServeHTTP(w, req)
 		if w.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("expected 405, got %d", w.Code)
 		}
 	})
 
-	t.Run("per-IP rate limit rejects excess registrations with 429", func(t *testing.T) {
-		dcrRateLimiter.reset()
+	t.Run("per-IP rate limit blocks spoofed leftmost XFF and rejects excess with 429", func(t *testing.T) {
+		const burst = 5
+		h := newTestHandler(burst, 1) // TRUSTED_PROXY_HOPS=1 (rightmost XFF = real client IP behind GFE)
 		body := `{"redirect_uris":["https://spark.example/callback"],"client_name":"Scanner"}`
-		for i := range dcrRateLimitMax {
+		for i := range burst {
 			req := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Forwarded-For", "203.0.113.42, 10.0.0.1")
+			// Attacker rotates spoofed leftmost XFF IP on every call; rightmost IP stays constant.
+			req.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d, 203.0.113.42", i+1))
 			w := httptest.NewRecorder()
-			handleClientRegistration(w, req)
+			h.ServeHTTP(w, req)
 			if w.Code != http.StatusCreated {
-				t.Fatalf("handleClientRegistration(attempt %d/%d) = %d, want 201", i+1, dcrRateLimitMax, w.Code)
+				t.Fatalf("DCR(attempt %d/%d) = %d, want 201", i+1, burst, w.Code)
 			}
 		}
 
-		// Next attempt from the same IP is rate-limited.
+		// Next attempt from the same real IP (even with a new spoofed leftmost XFF) is rate-limited.
 		reqBlocked := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(body))
 		reqBlocked.Header.Set("Content-Type", "application/json")
-		reqBlocked.Header.Set("X-Forwarded-For", "203.0.113.42")
+		reqBlocked.Header.Set("X-Forwarded-For", "192.0.2.99, 203.0.113.42")
 		wBlocked := httptest.NewRecorder()
-		handleClientRegistration(wBlocked, reqBlocked)
+		h.ServeHTTP(wBlocked, reqBlocked)
 		if wBlocked.Code != http.StatusTooManyRequests {
-			t.Fatalf("handleClientRegistration(over limit) = %d, want 429 (body: %s)", wBlocked.Code, wBlocked.Body.String())
+			t.Fatalf("DCR(over limit) = %d, want 429 (body: %s)", wBlocked.Code, wBlocked.Body.String())
 		}
 		if wBlocked.Header().Get("Retry-After") == "" {
-			t.Error("handleClientRegistration(429) missing Retry-After header")
+			t.Error("DCR(429) missing Retry-After header")
 		}
 
-		// A distinct IP is still allowed.
+		// A distinct real client IP is still allowed.
 		reqOther := httptest.NewRequest(http.MethodPost, "/api/oauth/register", strings.NewReader(body))
 		reqOther.Header.Set("Content-Type", "application/json")
-		reqOther.Header.Set("X-Forwarded-For", "198.51.100.7")
+		reqOther.Header.Set("X-Forwarded-For", "192.0.2.99, 198.51.100.7")
 		wOther := httptest.NewRecorder()
-		handleClientRegistration(wOther, reqOther)
+		h.ServeHTTP(wOther, reqOther)
 		if wOther.Code != http.StatusCreated {
-			t.Fatalf("handleClientRegistration(distinct IP) = %d, want 201", wOther.Code)
+			t.Fatalf("DCR(distinct IP) = %d, want 201", wOther.Code)
 		}
 	})
 }

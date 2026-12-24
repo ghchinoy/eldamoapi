@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -18,6 +17,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
+	"github.com/ghchinoy/mcpkit/netsec"
+	"github.com/ghchinoy/mcpkit/telemetry"
+	"github.com/ghchinoy/mcpkit/transport"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -459,121 +461,43 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	}, out, nil
 }
 
+// sseLoggingMiddleware disables reverse-proxy response buffering (Cloud Run /
+// GFE) for streaming endpoints such as /a2a and attaches a trace-correlated
+// structured request logger to the request context.
 func sseLoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("[HTTP Request] %s %s from %s (User-Agent: %s)", r.Method, r.URL.Path, r.RemoteAddr, r.UserAgent())
+		reqLog := telemetry.RequestLogger(r, telemetry.WithTrustedProxyHops(trustedProxyHops))
+		reqLog.Debug("http request", "method", r.Method, "user_agent", r.UserAgent())
 
-		// Ensure Cloud Run/GFE does not buffer Server-Sent Events (SSE)
+		// Ensure Cloud Run/GFE does not buffer streaming responses (SSE / A2A).
 		w.Header().Set("X-Accel-Buffering", "no")
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(telemetry.ContextWithLogger(r.Context(), reqLog)))
 	})
 }
 
-// mcpMethodPeekLimit bounds how many bytes logMCPMethod buffers from a POST
-// body to extract the JSON-RPC method and optional tool name.
-const mcpMethodPeekLimit = 4096
-
-// logMCPMethod peeks at the JSON-RPC request body on POST requests to log the
-// MCP method (and tool name for tools/call) so Cloud Run logs show protocol
-// intent alongside raw HTTP lines. The full body is reconstructed via
-// io.MultiReader so downstream handlers receive the unmodified stream.
-func logMCPMethod(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.Body != nil {
-			origBody := r.Body
-			peek, err := io.ReadAll(io.LimitReader(origBody, mcpMethodPeekLimit))
-			r.Body = struct {
-				io.Reader
-				io.Closer
-			}{
-				Reader: io.MultiReader(bytes.NewReader(peek), origBody),
-				Closer: origBody,
-			}
-			if err == nil && len(peek) > 0 {
-				var rpc struct {
-					Method string `json:"method"`
-					Params struct {
-						Name string `json:"name"`
-					} `json:"params"`
+// claimsTelemetryMiddleware enriches the request-scoped slog.Logger with the
+// authenticated user's sub and client_id from oauthMiddleware claims so
+// telemetry.MCPTelemetryMiddleware records user/client attribution on every
+// canonical mcp_request_completed event.
+func claimsTelemetryMiddleware(fallback *slog.Logger) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if claims, ok := ClaimsFromContext(ctx); ok {
+				var attrs []any
+				if sub, _ := claims["sub"].(string); sub != "" {
+					attrs = append(attrs, "sub", sub)
 				}
-				if json.Unmarshal(peek, &rpc) == nil && rpc.Method != "" {
-					if rpc.Params.Name != "" {
-						log.Printf("[mcp] %s %s", rpc.Method, rpc.Params.Name)
-					} else {
-						log.Printf("[mcp] %s", rpc.Method)
-					}
+				if cid, _ := claims["client_id"].(string); cid != "" {
+					attrs = append(attrs, "client_id", cid)
+				}
+				if len(attrs) > 0 {
+					ctx = telemetry.ContextWithLogger(ctx, telemetry.LoggerFromContext(ctx, fallback).With(attrs...))
 				}
 			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-type McpMultiplexerHandler struct {
-	sseHandler        http.Handler
-	streamableHandler http.Handler
-}
-
-func NewMcpMultiplexerHandler(getServer func(*http.Request) *mcp.Server) *McpMultiplexerHandler {
-	logger := slog.Default()
-	return &McpMultiplexerHandler{
-		sseHandler: logMCPMethod(mcp.NewSSEHandler(getServer, nil)),
-		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
-			Stateless:                    true,
-			Logger:                       logger,
-			PropagateRequestCancellation: true,
-			StreamKeepAlive:              eldamoStreamKeepAlive,
-			OnRequestSummary: func(_ context.Context, summary mcp.StreamableHTTPRequestSummary) {
-				logger.Info("mcp streamable request",
-					"method", summary.Method,
-					"is_notification", summary.IsNotification,
-					"is_response", summary.IsResponse,
-				)
-			},
-		}),
-	}
-}
-
-func (h *McpMultiplexerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Support selective SSE transport override (e.g. for Antigravity Desktop on Cloud
-	// Run / GFE buffering). Restricted to GET: the override exists solely to force the
-	// long-lived streaming connection onto the legacy SSE handler, which is what
-	// actually suffers from GFE response buffering. POST/DELETE must always fall
-	// through to the session-based auto-detection below, regardless of this header.
-	//
-	// Some Streamable-HTTP-only clients (e.g. opencode, Antigravity CLI/agy) send this
-	// header on every request — including their very first "initialize" call, a bare
-	// POST with no prior GET and no session established. The legacy SSE handler
-	// requires a session created by a prior GET, so blindly honoring this header for
-	// POST incorrectly 400s that handshake ("sending initialize: Bad Request") even
-	// though the client never intended to speak the legacy SSE transport at all.
-	if r.Method == http.MethodGet && strings.ToLower(r.Header.Get("X-Mcp-Force-Sse")) == "true" {
-		log.Printf("[Multiplexer] SSE force-override header detected. Routing strictly to SSEHandler: %s %s", r.Method, r.URL.RequestURI())
-		h.sseHandler.ServeHTTP(w, r)
-		return
-	}
-
-	hasSessionID := false
-	for k := range r.URL.Query() {
-		if strings.ToLower(k) == "sessionid" {
-			hasSessionID = true
-			break
+			return next(ctx, method, req)
 		}
 	}
-
-	// Route based on Streamable HTTP (SEP-2243 / 2026-07-28 & 2025-xx) vs legacy SSE traits
-	if r.Header.Get("MCP-Protocol-Version") != "" ||
-		r.Header.Get("Mcp-Session-Id") != "" ||
-		r.Method == "DELETE" ||
-		(r.Method == "POST" && !hasSessionID) {
-		log.Printf("[Multiplexer] Routing to StreamableHTTPHandler: %s %s", r.Method, r.URL.RequestURI())
-		h.streamableHandler.ServeHTTP(w, r)
-		return
-	}
-
-	log.Printf("[Multiplexer] Routing to SSEHandler: %s %s", r.Method, r.URL.RequestURI())
-	h.sseHandler.ServeHTTP(w, r)
 }
 
 func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
@@ -589,19 +513,7 @@ func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Dynamically determine scheme (HTTPS unless local development)
-	scheme := "https"
-	if r.TLS == nil && (strings.HasPrefix(r.Host, "localhost:") || strings.HasPrefix(r.Host, "127.0.0.1:")) {
-		scheme = "http"
-	}
-
-	// Use standard X-Forwarded-Host or Host
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-
-	baseURL := fmt.Sprintf("%s://%s", scheme, host)
+	baseURL := requestBaseURL(r)
 
 	// Build OAuth 2.1 Server Metadata
 	metadata := map[string]any{
@@ -713,6 +625,11 @@ func createMCPServer() *mcp.Server {
 		SetCacheable:      setEldamoCacheablePolicy,
 		CompletionHandler: eldamoCompletionHandler,
 	})
+
+	server.AddReceivingMiddleware(
+		claimsTelemetryMiddleware(slog.Default()),
+		telemetry.MCPTelemetryMiddleware(slog.Default()),
+	)
 
 	// Register tools using type-safe AddTool helper with explicit ToolAnnotations.
 	// In-memory lexicon tools are closed-world and idempotent; TTS calls an external service.
@@ -1103,10 +1020,20 @@ func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.
 }
 
 func main() {
-	log.Println("Initializing Firebase and Firestore clients...")
+	logger := telemetry.NewLogger()
+	slog.SetDefault(logger)
+
+	hops, err := netsec.ParseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	if err != nil {
+		logger.Error("invalid TRUSTED_PROXY_HOPS configuration", "error", err)
+		os.Exit(1)
+	}
+	trustedProxyHops = hops
+
+	logger.Info("initializing Firebase and Firestore clients")
 	initFirebase()
 
-	log.Println("Initializing Eldamo in-memory index...")
+	logger.Info("initializing Eldamo in-memory index")
 	rawBytes, err := data.GetJSONL()
 	if err != nil {
 		log.Fatalf("Failed to decompress embedded dataset: %v", err)
@@ -1116,15 +1043,41 @@ func main() {
 		log.Fatalf("Failed to initialize search index: %v", err)
 	}
 	if manifest, err := data.GetManifest(); err == nil && manifest.EldamoVersion != "" {
-		log.Printf("Successfully loaded search index with %d words (Eldamo %s).", len(lexiconIndex.Words), manifest.EldamoVersion)
+		logger.Info("loaded Eldamo search index",
+			"words", len(lexiconIndex.Words),
+			"eldamo_version", manifest.EldamoVersion,
+			"source_tag", manifest.SourceTag,
+		)
 	} else {
-		log.Printf("Successfully loaded search index with %d words.", len(lexiconIndex.Words))
+		logger.Info("loaded Eldamo search index", "words", len(lexiconIndex.Words))
 	}
 
 	server := createMCPServer()
 
-	// Create multiplexed handler to support both SSE and Streamable HTTP transports
-	handler := NewMcpMultiplexerHandler(func(*http.Request) *mcp.Server { return server })
+	// Create multiplexed handler to support both Streamable HTTP and legacy SSE transports
+	handler := transport.NewMultiplexer(
+		func(*http.Request) *mcp.Server { return server },
+		&transport.MultiplexerOptions{
+			Logger:           logger,
+			TrustedProxyHops: hops,
+			StreamKeepAlive:  eldamoStreamKeepAlive,
+		},
+	)
+
+	limiters := netsec.DefaultRateLimiters()
+	rateLimitOpts := []netsec.RateLimitOption{
+		netsec.WithTrustedProxyHops(hops),
+		netsec.WithOnRateLimited(func(r *http.Request, bucket, remoteIP string) {
+			telemetry.RequestLogger(r,
+				telemetry.WithBaseLogger(logger),
+				telemetry.WithTrustedProxyHops(hops),
+			).Warn("rate limit exceeded",
+				"event", "rate_limited",
+				"bucket", bucket,
+				"remoteIP", remoteIP,
+			)
+		}),
+	}
 
 	// gate wraps a handler with a scope check. Claims are already verified and
 	// stashed in the context by oauthMiddleware — no second JWT parse needed.
@@ -1132,7 +1085,15 @@ func main() {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims, ok := ClaimsFromContext(r.Context())
 			if !ok || !authorizeScopes(claims, requiredScope) {
-				log.Printf("[Auth] Denied scope %q for %s %s", requiredScope, r.Method, r.URL.Path)
+				telemetry.RequestLogger(r,
+					telemetry.WithBaseLogger(logger),
+					telemetry.WithTrustedProxyHops(hops),
+				).Warn("insufficient scope",
+					"event", "oauth_rejected",
+					"reason", "insufficient_scope",
+					"required_scope", requiredScope,
+					"method", r.Method,
+				)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{
@@ -1145,10 +1106,12 @@ func main() {
 		})
 	}
 
-	// oauthMiddleware must run first to stash claims, then gate reads them.
-	// Streamable HTTP logs via OnRequestSummary; legacy SSE wraps logMCPMethod inside NewMcpMultiplexerHandler.
-	// Order: oauthMiddleware → sseLoggingMiddleware → gate(scope) → mcpHandler
-	secureHandler := oauthMiddleware(sseLoggingMiddleware(gate("lexicon:read", handler)))
+	// Order: rateLimit -> maxBody -> oauthMiddleware -> gate(scope) -> transport.Multiplexer
+	secureHandler := limiters.MCP.Middleware("mcp", 5, rateLimitOpts...)(
+		netsec.MaxBodyBytes(netsec.DefaultMaxMCPRequestBodyBytes)(
+			oauthMiddleware(gate("lexicon:read", handler)),
+		),
+	)
 
 	// Support simple Liveness probe
 	mux := http.NewServeMux()
@@ -1167,15 +1130,29 @@ func main() {
 	mux.HandleFunc(protectedResourceMetadataPrefix+"/", handleProtectedResourceMetadata)
 
 	// Mount the OAuth 2.1 authorize-callback endpoint
-	mux.HandleFunc("/api/oauth/authorize-callback", handleAuthCallback)
+	mux.Handle("/api/oauth/authorize-callback",
+		limiters.OAuth.Middleware("oauth", 5, rateLimitOpts...)(
+			netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)(
+				http.HandlerFunc(handleAuthCallback),
+			),
+		),
+	)
 
 	// Mount the OAuth 2.1 token endpoint
-	mux.HandleFunc("/api/oauth/token", handleTokenExchange)
+	mux.Handle("/api/oauth/token",
+		limiters.OAuth.Middleware("oauth", 5, rateLimitOpts...)(
+			netsec.MaxBodyBytes(netsec.DefaultMaxOAuthRequestBodyBytes)(
+				http.HandlerFunc(handleTokenExchange),
+			),
+		),
+	)
 
 	// Mount the RFC 7591 Dynamic Client Registration endpoint. Coexists with
 	// CIMD; issues public (PKCE) client_ids so DCR-only clients (e.g. Spark)
 	// can self-register. Proxied by mithlond-web's /api/oauth/** Hosting rewrite.
-	mux.HandleFunc("/api/oauth/register", handleClientRegistration)
+	mux.Handle("/api/oauth/register",
+		newDCRHandler(limiters.DCR, hops, logger),
+	)
 
 	// Mount the MCP handler at /mcp (canonical Streamable HTTP), /sse (legacy alias),
 	// and /{$} (exact base-path probe for clients such as Gemini Spark).
@@ -1186,9 +1163,13 @@ func main() {
 	// --- A2A (Agent2Agent) exposure ---
 	// Public, unauthenticated AgentCard discovery document.
 	mux.HandleFunc(a2asrv.WellKnownAgentCardPath, handleAgentCard)
-	// Protected A2A JSON-RPC endpoint, behind the same OAuth verifier and SSE
-	// header/logging middleware as the MCP transport.
-	a2aHandler := oauthMiddleware(sseLoggingMiddleware(newA2AHandler()))
+	// Protected A2A JSON-RPC endpoint, behind the same OAuth verifier, bounded
+	// rate/body guards, and X-Accel-Buffering: no middleware as MCP.
+	a2aHandler := limiters.MCP.Middleware("a2a", 5, rateLimitOpts...)(
+		netsec.MaxBodyBytes(netsec.DefaultMaxMCPRequestBodyBytes)(
+			oauthMiddleware(sseLoggingMiddleware(newA2AHandler())),
+		),
+	)
 	mux.Handle(a2aBasePath, a2aHandler)
 	mux.Handle(a2aBasePath+"/", a2aHandler)
 
@@ -1197,29 +1178,29 @@ func main() {
 		port = "8080"
 	}
 
-	// WriteTimeout MUST remain 0: this dual-protocol server holds long-lived
+	// transport.NewHTTPServer guarantees WriteTimeout: 0 (preserving long-lived
 	// legacy SSE streams, MCP subscriptions/listen streams, and streaming A2A
-	// LLM tasks open past 60s. Per-request cancellation and StreamKeepAlive
-	// bound request lifetimes instead.
-	httpServer := &http.Server{
-		Addr:              ":" + port,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	// LLM tasks), ReadHeaderTimeout: 10s, ReadTimeout: 30s, IdleTimeout: 120s.
+	httpServer := transport.NewHTTPServer(":"+port, mux)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("Eldamo MCP & A2A Server v%s listening on port %s (/mcp, /sse, /a2a)", eldamoServerVersion, port)
+		logger.Info("server listening",
+			"name", "eldamo-mcp-server",
+			"version", eldamoServerVersion,
+			"port", port,
+			"trusted_proxy_hops", hops,
+			"endpoints", []string{"/mcp", "/sse", "/a2a"},
+		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server failed: %v", err)
 		}
 	}()
 
 	<-stop
-	log.Println("Shutting down Eldamo server gracefully...")
+	logger.Info("shutting down Eldamo server gracefully")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
