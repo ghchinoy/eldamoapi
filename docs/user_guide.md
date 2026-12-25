@@ -254,9 +254,10 @@ When running inside an MCP-enabled environment (or when TTS is configured), you 
 * **Tool Name:** `render_elvish_audio`
 * **Parameters:**
   * `text` (required): The Elvish word or phrase to pronounce (e.g., `"Elen síla lúmenn’ omentielvo"`).
-  * `voice` (optional): TTS voice identifier — `"sarah"` (default), `"bella"`, `"adam"`, `"emma"`.
+  * `voice` (optional): TTS voice identifier — defaults to `"ef_dora"` (Spanish, pure monophthongs & crisp alveolar tap `/ɾ/`). Recommended alternatives: `"if_sara"` (Sindarin/verse), `"bf_emma"` (British RP), `"em_alex"`, `"im_nicola"`, `"ff_siwis"` (legacy `"sarah"`, `"bella"`, `"adam"` remain supported).
   * `speed` (optional): Playback speed — defaults to `0.8` (recommended for clear Elvish phonemes).
-* **Output:** Returns computed IPA phonemes and a streaming WAV audio URL (e.g. `https://lhongant.mithlond.com/api/audio/<hash>.wav`).
+  * `language` (optional): Elvish language mode — `"quenya"` or `"sindarin"` (also accepts Eldamo codes `"q"`, `"nq"`, `"s"`, `"ns"`) for accurate hiatus, consonantal `y`, and final `-f` rules.
+* **Output:** Returns Canonical Appendix E IPA, syllable breakdown, Kokoro IPA phonemes, a streaming WAV audio URL (e.g. `https://lhongant.mithlond.com/api/audio/<hash>.wav`), and typed `structuredContent`.
 
 ---
 

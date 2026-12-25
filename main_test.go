@@ -74,7 +74,7 @@ func TestIntegrationServer(t *testing.T) {
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
 			t.Errorf("Tool %q expected ReadOnlyHint = true", tool.Name)
 		}
-		if tool.Name != "render_elvish_audio" && tool.OutputSchema == nil {
+		if tool.OutputSchema == nil {
 			t.Errorf("Read tool %q expected non-nil OutputSchema", tool.Name)
 		}
 	}
@@ -1122,4 +1122,125 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 	if strings.Contains(logOut, `"server session connected"`) || strings.Contains(logOut, `"server session disconnected"`) {
 		t.Errorf("expected stateless go-sdk session connect/disconnect INFO logs to be suppressed, got:\n%s", logOut)
 	}
+}
+
+func TestRenderElvishAudioHandler(t *testing.T) {
+	t.Run("defaults to ef_dora and surfaces canonical IPA and syllables", func(t *testing.T) {
+		var gotBody map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/g2p" || r.Method != http.MethodPost {
+				t.Errorf("TTS request = %s %s, want POST /api/g2p", r.Method, r.URL.Path)
+			}
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode TTS request body failed: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":             "ok",
+				"clean_text":         "Namárië",
+				"syllables":          "na.MÁ.ri.ë",
+				"phonemes":           "naˈmaɾie",
+				"canonical_phonemes": "naˈmaːriɛ",
+				"audio_url":          "/api/audio/abc123.wav",
+			})
+		}))
+		defer ts.Close()
+
+		t.Setenv("ELVISH_TTS_URL", ts.URL+"/")
+
+		callRes, structured, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+			Text: "Namárië",
+		})
+		if err != nil {
+			t.Fatalf("renderElvishAudioHandler(Namárië) failed: %v", err)
+		}
+		if gotBody["voice"] != "ef_dora" {
+			t.Errorf("TTS payload voice = %v, want ef_dora", gotBody["voice"])
+		}
+		if gotBody["speed"] != float64(0.8) {
+			t.Errorf("TTS payload speed = %v, want 0.8", gotBody["speed"])
+		}
+		if _, hasLang := gotBody["language"]; hasLang {
+			t.Errorf("TTS payload unexpectedly included language=%v when omitted", gotBody["language"])
+		}
+		if structured == nil {
+			t.Fatal("renderElvishAudioHandler returned nil structured result")
+		}
+		if structured.Voice != "ef_dora" || structured.CanonicalPhonemes != "naˈmaːriɛ" || structured.Syllables != "na.MÁ.ri.ë" {
+			t.Errorf("structured result = %+v, want voice=ef_dora canonical=naˈmaːriɛ syllables=na.MÁ.ri.ë", structured)
+		}
+		if structured.AudioURL != ts.URL+"/api/audio/abc123.wav" {
+			t.Errorf("structured AudioURL = %q, want %q", structured.AudioURL, ts.URL+"/api/audio/abc123.wav")
+		}
+		text := callRes.Content[0].(*mcp.TextContent).Text
+		for _, want := range []string{"voice: ef_dora", "Canonical IPA: naˈmaːriɛ", "Syllables: na.MÁ.ri.ë", "Kokoro Phonemes: naˈmaɾie", ts.URL + "/api/audio/abc123.wav"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("renderElvishAudioHandler text missing %q:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("normalizes Eldamo language codes and forwards custom voice", func(t *testing.T) {
+		var gotBody map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"phonemes":           "ˈbɛlɛɡaɪr",
+				"canonical_phonemes": "ˈbɛlɛɡaɪr",
+				"syllables":          "BE.le.gaer",
+				"audio_url":          "/api/audio/sin.wav",
+			})
+		}))
+		defer ts.Close()
+		t.Setenv("ELVISH_TTS_URL", ts.URL)
+
+		_, structured, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+			Text:     "Belegaer",
+			Voice:    "if_sara",
+			Speed:    0.9,
+			Language: "ns",
+		})
+		if err != nil {
+			t.Fatalf("renderElvishAudioHandler(Belegaer, ns) failed: %v", err)
+		}
+		if gotBody["language"] != "sindarin" {
+			t.Errorf("TTS payload language = %v, want sindarin", gotBody["language"])
+		}
+		if gotBody["voice"] != "if_sara" {
+			t.Errorf("TTS payload voice = %v, want if_sara", gotBody["voice"])
+		}
+		if structured.Language != "sindarin" {
+			t.Errorf("structured Language = %q, want sindarin", structured.Language)
+		}
+	})
+
+	t.Run("surfaces backend 400 detail message", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"detail":"Unsupported voice 'bad_voice'"}`))
+		}))
+		defer ts.Close()
+		t.Setenv("ELVISH_TTS_URL", ts.URL)
+
+		_, _, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+			Text:  "Elen",
+			Voice: "bad_voice",
+		})
+		if err == nil || !strings.Contains(err.Error(), "Unsupported voice 'bad_voice'") {
+			t.Errorf("renderElvishAudioHandler(bad_voice) err = %v, want detail message", err)
+		}
+	})
+
+	t.Run("returns tool error when ELVISH_TTS_URL unset", func(t *testing.T) {
+		t.Setenv("ELVISH_TTS_URL", "")
+		res, _, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{Text: "Elen"})
+		if err != nil {
+			t.Fatalf("renderElvishAudioHandler(unset URL) returned protocol error %v, want IsError result", err)
+		}
+		if res == nil || !res.IsError {
+			t.Errorf("renderElvishAudioHandler(unset URL) = %+v, want IsError=true", res)
+		}
+	})
 }

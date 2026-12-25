@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -75,9 +76,21 @@ type GetEtymologyGraphArgs struct {
 }
 
 type RenderElvishAudioArgs struct {
-	Text  string  `json:"text" jsonschema:"The Elvish word or phrase to pronounce."`
-	Voice string  `json:"voice,omitempty" jsonschema:"Optional voice identifier (e.g., 'sarah', 'bella', 'adam')."`
-	Speed float64 `json:"speed,omitempty" jsonschema:"Optional speed, default 0.8."`
+	Text     string  `json:"text" jsonschema:"The Elvish word or phrase to pronounce."`
+	Voice    string  `json:"voice,omitempty" jsonschema:"Optional voice identifier. Recommended: 'ef_dora' (default, pure monophthongs & crisp alveolar tap), 'if_sara' (Sindarin/verse), 'bf_emma' (British RP), 'em_alex', 'im_nicola', 'ff_siwis' (legacy 'sarah', 'bella', 'adam' also supported)."`
+	Speed    float64 `json:"speed,omitempty" jsonschema:"Optional playback speed, default 0.8."`
+	Language string  `json:"language,omitempty" jsonschema:"Optional Elvish language mode ('quenya' or 'sindarin'; also accepts Eldamo codes 'q'/'nq'/'s'/'ns') for accurate hiatus, consonantal y, and final -f rules."`
+}
+
+type RenderElvishAudioResult struct {
+	Text              string  `json:"text"`
+	Voice             string  `json:"voice"`
+	Speed             float64 `json:"speed"`
+	Language          string  `json:"language,omitempty"`
+	Phonemes          string  `json:"phonemes"`
+	CanonicalPhonemes string  `json:"canonical_phonemes,omitempty"`
+	Syllables         string  `json:"syllables,omitempty"`
+	AudioURL          string  `json:"audio_url"`
 }
 
 type EnquireLexiconResult struct {
@@ -108,24 +121,38 @@ type GetEtymologyGraphResult struct {
 	DOT   string                `json:"dot,omitempty"`
 }
 
-func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, args RenderElvishAudioArgs) (*mcp.CallToolResult, any, error) {
-	voice := args.Voice
+func normalizeTTSLanguage(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "q", "nq", "quenya":
+		return "quenya"
+	case "s", "ns", "sindarin":
+		return "sindarin"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, args RenderElvishAudioArgs) (*mcp.CallToolResult, *RenderElvishAudioResult, error) {
+	voice := strings.TrimSpace(args.Voice)
 	if voice == "" {
-		voice = "sarah"
+		voice = "ef_dora"
 	}
 	speed := args.Speed
 	if speed == 0 {
 		speed = 0.8 // Default to slightly slower
 	}
+	language := normalizeTTSLanguage(args.Language)
 
-	log.Printf("[Tool Call] render_elvish_audio: text=%q (voice=%q, speed=%.1f)", args.Text, voice, speed)
+	log.Printf("[Tool Call] render_elvish_audio: text=%q (voice=%q, speed=%.1f, language=%q)", args.Text, voice, speed, language)
 
-	ttsURL := os.Getenv("ELVISH_TTS_URL")
+	ttsURL := strings.TrimRight(strings.TrimSpace(os.Getenv("ELVISH_TTS_URL")), "/")
 	if ttsURL == "" {
-		log.Printf("[Tool Result] render_elvish_audio: error: TTS_SERVICE_URL not configured")
+		log.Printf("[Tool Result] render_elvish_audio: error: ELVISH_TTS_URL not configured")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: "Error: TTS_SERVICE_URL not configured."},
+				&mcp.TextContent{Text: "Error: ELVISH_TTS_URL not configured."},
 			},
 			IsError: true,
 		}, nil, nil
@@ -135,6 +162,9 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		"text":  args.Text,
 		"voice": voice,
 		"speed": speed,
+	}
+	if language != "" {
+		payload["language"] = language
 	}
 
 	body, err := json.Marshal(payload)
@@ -155,13 +185,26 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("[Tool Result] render_elvish_audio: TTS service returned status %d", resp.StatusCode)
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		detail := strings.TrimSpace(string(errSnippet))
+		var apiErr struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(errSnippet, &apiErr) == nil && apiErr.Detail != "" {
+			detail = apiErr.Detail
+		}
+		log.Printf("[Tool Result] render_elvish_audio: TTS service returned status %d: %s", resp.StatusCode, detail)
+		if detail != "" {
+			return nil, nil, fmt.Errorf("TTS service returned status %d: %s", resp.StatusCode, detail)
+		}
 		return nil, nil, fmt.Errorf("TTS service returned status: %d", resp.StatusCode)
 	}
 
 	var ttsResp struct {
-		AudioURL string `json:"audio_url"`
-		Phonemes string `json:"phonemes"`
+		AudioURL          string `json:"audio_url"`
+		Phonemes          string `json:"phonemes"`
+		CanonicalPhonemes string `json:"canonical_phonemes"`
+		Syllables         string `json:"syllables"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&ttsResp); err != nil {
 		log.Printf("[Tool Result] render_elvish_audio: failed to decode response: %v", err)
@@ -169,13 +212,38 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	}
 
 	fullAudioURL := ttsURL + ttsResp.AudioURL
-	log.Printf("[Tool Result] render_elvish_audio: synthesized for %q (phonemes=%q, audio_url=%q)", args.Text, ttsResp.Phonemes, fullAudioURL)
-	msg := fmt.Sprintf("Synthesized pronunciation for %q (speed: %.1f).\n\nPhonemes: %s\nAudio URL: %s", args.Text, speed, ttsResp.Phonemes, fullAudioURL)
+	log.Printf("[Tool Result] render_elvish_audio: synthesized for %q (voice=%q, language=%q, canonical=%q, phonemes=%q, audio_url=%q)",
+		args.Text, voice, language, ttsResp.CanonicalPhonemes, ttsResp.Phonemes, fullAudioURL)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Synthesized pronunciation for %q (voice: %s, speed: %.1f", args.Text, voice, speed)
+	if language != "" {
+		fmt.Fprintf(&sb, ", language: %s", language)
+	}
+	sb.WriteString(").\n")
+	if ttsResp.CanonicalPhonemes != "" {
+		fmt.Fprintf(&sb, "\nCanonical IPA: %s", ttsResp.CanonicalPhonemes)
+	}
+	if ttsResp.Syllables != "" {
+		fmt.Fprintf(&sb, "\nSyllables: %s", ttsResp.Syllables)
+	}
+	fmt.Fprintf(&sb, "\nKokoro Phonemes: %s\nAudio URL: %s", ttsResp.Phonemes, fullAudioURL)
+
+	result := &RenderElvishAudioResult{
+		Text:              args.Text,
+		Voice:             voice,
+		Speed:             speed,
+		Language:          language,
+		Phonemes:          ttsResp.Phonemes,
+		CanonicalPhonemes: ttsResp.CanonicalPhonemes,
+		Syllables:         ttsResp.Syllables,
+		AudioURL:          fullAudioURL,
+	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
+			&mcp.TextContent{Text: sb.String()},
 		},
-	}, nil, nil
+	}, result, nil
 }
 
 func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args EnquireLexiconArgs) (*mcp.CallToolResult, *EnquireLexiconResult, error) {
