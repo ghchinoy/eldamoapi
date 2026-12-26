@@ -71,8 +71,8 @@ github.com/envoyproxy/protoc-gen-validate v1.3.4 h1:pLBI0bZPgzMexIMvBvC72LGf2pN+
 github.com/envoyproxy/protoc-gen-validate v1.3.4/go.mod h1:TsndJ/ngyIdQRhMcVVGDDHINPLWB7C82oDArY51KfB0=
 github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeORc=
 github.com/felixge/httpsnoop v1.1.0/go.mod h1:Zqxgdd+1Rkcz8euOqdr7lqgCRJztwr5hp9vDSi5UZCE=
-github.com/ghchinoy/mcpkit v0.2.1 h1:Zq+qHLOkKrdXvyRKfb2ur1W2E8bdO0AchTvGU+jVElk=
-github.com/ghchinoy/mcpkit v0.2.1/go.mod h1:V+YI+lcJwasfmN0PC4i1B+q7fcIdau3eRhuPK6Yk3Rc=
+github.com/ghchinoy/mcpkit v0.2.2 h1:qm3PoTNthgC9ViDxiVBU0gjmEJ6HJyxrajVdOGhW6wM=
+github.com/ghchinoy/mcpkit v0.2.2/go.mod h1:V+YI+lcJwasfmN0PC4i1B+q7fcIdau3eRhuPK6Yk3Rc=
 github.com/go-jose/go-jose/v4 v4.1.9 h1:pKfeQkig1NmgK4hJrZYXLEYURXfoJB61Larw0uIW4gY=
 github.com/go-jose/go-jose/v4 v4.1.9/go.mod h1:x4oUasVrzR7071A4TnHLGSPpNOm2a21K9Kf04k1rs08=
 github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
