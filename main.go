@@ -49,11 +49,17 @@ func boolPtr(v bool) *bool { return &v }
 
 var lexiconIndex *index.Index
 
+const (
+	defaultSearchLimit = 20
+	maxSearchLimit     = 50
+)
+
 type EnquireLexiconArgs struct {
 	Query    string `json:"query" jsonschema:"The keyword or prefix to search for (diacritic-insensitive, e.g., 'star', 'flower', 'elendil', 'namarie')."`
 	Language string `json:"language,omitempty" jsonschema:"Optional Eldamo language code (e.g., 'q' Quenya, 'nq' Neo-Quenya, 's' Sindarin, 'ns' Neo-Sindarin, 'p' Primitive Elvish, 'n' Noldorin, 't' Telerin, 'ad' Adunaic). Common names like 'quenya' or 'sindarin' are also normalized."`
 	Speech   string `json:"speech,omitempty" jsonschema:"Optional part-of-speech code (e.g., 'n' noun, 'vb' verb, 'adj' adjective, 'adv' adverb, 'root', 'phrase', 'masc-name', 'fem-name', 'place-name', 'proper-name', 'suf', 'pref'). English names like 'noun' or 'verb' are also normalized."`
 	Category string `json:"category,omitempty" jsonschema:"Optional Eldamo semantic taxonomy category code (e.g., 'PW_SR' Stars, 'AN_BI' Birds, 'GR_PN' Pronouns). Use language='nq'/'ns' for Neo-Elvish or speech='root' for roots."`
+	Limit    int    `json:"limit,omitempty" jsonschema:"Maximum number of ranked matches to return (default 20, max 50). Results are ranked by exact headword/gloss match and late-conception era first; check 'total' and narrow with filters or raise 'limit' if needed."`
 }
 
 type GetWordDetailsArgs struct {
@@ -208,6 +214,39 @@ func wordDetailFromFlat(w *index.FlatWord) *WordDetail {
 		Derivs:       w.Derivs,
 		Precursors:   w.Precursors,
 	}
+}
+
+// isStructuredFirstClient reports whether the caller negotiated MCP 2026-07-28
+// (via the MCP-Protocol-Version HTTP header or JSON-RPC _meta), indicating it
+// natively consumes structuredContent and should receive a concise summary
+// (<= 1 KiB) in content[0].text rather than a duplicated prose/DOT payload.
+func isStructuredFirstClient(req *mcp.CallToolRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.Extra != nil && req.Extra.Header != nil {
+		if v := strings.TrimSpace(req.Extra.Header.Get("MCP-Protocol-Version")); v >= "2026-07-28" {
+			return true
+		}
+	}
+	if req.Params != nil {
+		if meta := req.Params.GetMeta(); meta != nil {
+			if v, ok := meta["io.modelcontextprotocol/protocolVersion"].(string); ok && strings.TrimSpace(v) >= "2026-07-28" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// truncateRunes returns s truncated to at most maxRunes Unicode runes with an
+// ellipsis suffix when truncated.
+func truncateRunes(s string, maxRunes int) (string, bool) {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s, false
+	}
+	return strings.TrimSpace(string(runes[:maxRunes])) + "…", true
 }
 
 func formatSummaryLine(s *LexiconEntrySummary) string {
@@ -451,17 +490,37 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 		}, &EnquireLexiconResult{Total: 0, Count: 0, Matches: []*LexiconEntrySummary{}}, nil
 	}
 
-	// Cap total results at 50
-	limit := min(len(combined), 50)
+	// Apply requested limit (default 20, capped at 50)
+	maxResults := args.Limit
+	if maxResults <= 0 {
+		maxResults = defaultSearchLimit
+	}
+	if maxResults > maxSearchLimit {
+		maxResults = maxSearchLimit
+	}
+	limit := min(len(combined), maxResults)
 	summaries := summarizeWords(combined[:limit])
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Found %d matches (showing top %d):\n", len(combined), limit)
-	for _, s := range summaries {
+	if len(combined) > limit {
+		fmt.Fprintf(&sb, "Found %d matches (showing top %d of %d; narrow with filters or pass limit up to %d):\n", len(combined), limit, len(combined), maxSearchLimit)
+	} else {
+		fmt.Fprintf(&sb, "Found %d matches:\n", len(combined))
+	}
+	textPreviewCount := len(summaries)
+	if isStructuredFirstClient(req) && textPreviewCount > 8 {
+		// Keep content[0].text concise (< 1 KiB) for MCP 2026-07-28 clients;
+		// all ranked summaries are present in structuredContent.matches.
+		textPreviewCount = 8
+	}
+	for _, s := range summaries[:textPreviewCount] {
 		sb.WriteString(formatSummaryLine(s))
 		sb.WriteByte('\n')
 	}
-	sb.WriteString("\nCall get_word_details(id) or read eldamo://word/{id} for full etymology notes and citations.")
+	if textPreviewCount < len(summaries) {
+		fmt.Fprintf(&sb, "… plus %d more matches in structuredContent.matches.\n", len(summaries)-textPreviewCount)
+	}
+	sb.WriteString("\nCall get_word_details(id) or read eldamo://word/{id} for complete Eldamo notes and citations.")
 
 	log.Printf("[Tool Result] enquire_lexicon: found %d matches (returned top %d) for query=%q", len(combined), limit, query)
 	out := &EnquireLexiconResult{
@@ -519,10 +578,20 @@ func getWordDetailsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 	if len(detail.Derivs) > 0 {
 		fmt.Fprintf(&sb, "Derivs: %s\n", strings.Join(detail.Derivs, ", "))
 	}
-	if detail.NotesCleaned != "" {
-		fmt.Fprintf(&sb, "\nNotes:\n%s", detail.NotesCleaned)
-	} else if detail.Notes != "" {
-		fmt.Fprintf(&sb, "\nNotes:\n%s", detail.Notes)
+	notesText := detail.NotesCleaned
+	if notesText == "" {
+		notesText = detail.Notes
+	}
+	if notesText != "" {
+		if isStructuredFirstClient(req) {
+			if preview, truncated := truncateRunes(notesText, 240); truncated {
+				fmt.Fprintf(&sb, "\nNotes preview: %s\n(Full verbatim notes — %d chars — provided in structuredContent.word.notes_cleaned.)", preview, len(notesText))
+			} else {
+				fmt.Fprintf(&sb, "\nNotes:\n%s", notesText)
+			}
+		} else {
+			fmt.Fprintf(&sb, "\nNotes:\n%s", notesText)
+		}
 	}
 
 	log.Printf("[Tool Result] get_word_details: found details for word ID %q", id)
@@ -705,18 +774,40 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	}
 	msg.WriteString(").")
 
-	if format == "json" {
-		msg.WriteString("\n\nNodes:\n")
-		for _, n := range graph.Nodes {
-			if n.Gloss != "" {
-				fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
-			} else {
-				fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+	if isStructuredFirstClient(req) {
+		// Keep content[0].text concise (< 1 KiB) for MCP 2026-07-28 clients;
+		// full graph nodes/edges and DOT source live in structuredContent.
+		maxPreview := min(len(graph.Nodes), 8)
+		if maxPreview > 0 {
+			msg.WriteString("\nNodes preview:\n")
+			for _, n := range graph.Nodes[:maxPreview] {
+				if n.Gloss != "" {
+					fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
+				} else {
+					fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+				}
+			}
+			if len(graph.Nodes) > maxPreview {
+				fmt.Fprintf(&msg, "… plus %d more nodes in structuredContent.\n", len(graph.Nodes)-maxPreview)
 			}
 		}
-	}
-	if format == "dot" || format == "both" {
-		fmt.Fprintf(&msg, "\n\n```dot\n%s```", dot)
+		if dot != "" {
+			fmt.Fprintf(&msg, "Full semantic Graphviz DOT (%d bytes) provided in structuredContent.dot.", len(dot))
+		}
+	} else {
+		if format == "json" {
+			msg.WriteString("\n\nNodes:\n")
+			for _, n := range graph.Nodes {
+				if n.Gloss != "" {
+					fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
+				} else {
+					fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+				}
+			}
+		}
+		if format == "dot" || format == "both" {
+			fmt.Fprintf(&msg, "\n\n```dot\n%s```", dot)
+		}
 	}
 
 	log.Printf("[Tool Result] get_etymology_graph: nodes=%d, edges=%d, format=%s",
@@ -994,8 +1085,9 @@ func createMCPServer() *mcp.Server {
 		Icons:       eldamoIcons,
 	}, &mcp.ServerOptions{
 		Instructions: "Search Tolkien's Elvish languages (Quenya, Sindarin, Primitive Elvish, Old Noldorin) " +
-			"using enquire_lexicon, get_word_details, get_derivations, get_root_anchors, and get_etymology_graph, " +
-			"read eldamo://word/{id} resources directly, or discover workflow skills via skills/list " +
+			"using enquire_lexicon (returns compact ranked summaries, default 20, max 50, plus total match count) to find page IDs, " +
+			"then call get_word_details(id) or read eldamo://word/{id} for complete verbatim Eldamo notes and citations. " +
+			"Use get_derivations, get_root_anchors, and get_etymology_graph for lineage, or discover workflow skills via skills/list " +
 			"(e.g. skill://etymology-diagram/SKILL.md, skill://neologism-builder/SKILL.md).",
 		// Use mcpkit's StatelessServerLogger (LevelWarn) so stateless Streamable HTTP
 		// requests do not emit ephemeral "server session connected/disconnected" INFO
@@ -1030,7 +1122,7 @@ func createMCPServer() *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "enquire_lexicon",
 		Title:       "Search Lexicon",
-		Description: "Search the Eldamo Tolkien lexicon with Unicode diacritic folding and relevance ranking. Combines prefix spelling and keyword search across words, glosses, and notes, returning compact summaries (capped at 50); use get_word_details(id) for full notes.",
+		Description: "Search the Eldamo Tolkien lexicon with Unicode diacritic folding and relevance ranking. Returns compact top-N summaries (default 20, max 50) plus the total match count; call get_word_details(id) or read eldamo://word/{id} for complete verbatim Eldamo notes and citations.",
 		InputSchema: buildEnquireLexiconInputSchema(),
 		Icons:       eldamoIcons,
 		Annotations: &mcp.ToolAnnotations{

@@ -57,8 +57,8 @@ The server exposes specialized tools, workflow prompts, read-only resources (inc
 ### 🛠️ Tools
 
 1. **`enquire_lexicon`** (*Title:* "Search Lexicon")
-   * Performs diacritic-folded, relevance-ranked Tolkien linguistic search across prefix spellings, glosses, and notes, returning compact summaries (use `get_word_details` for full notes).
-   * **Arguments:** `query` (required), `language` (dataset enum + aliases like `quenya`/`sindarin`), `speech` (dataset enum + aliases like `noun`/`verb`), `category` (Eldamo semantic taxonomy code, e.g. `PW_SR`)
+   * Performs diacritic-folded, relevance-ranked Tolkien linguistic search across prefix spellings, glosses, and notes, returning compact top-N summaries (default `20`, max `50`) plus the exact unfiltered `total` count. Call `get_word_details(id)` or read `eldamo://word/{id}` for complete verbatim Eldamo notes and citations.
+   * **Arguments:** `query` (required), `language` (dataset enum + aliases like `quenya`/`sindarin`), `speech` (dataset enum + aliases like `noun`/`verb`), `category` (Eldamo semantic taxonomy code, e.g. `PW_SR`), `limit` (optional, default `20`, max `50`)
 2. **`get_word_details`** (*Title:* "Word Details")
    * Fetches complete linguistic metadata and cleaned etymology notes for an entry (omitting redundant raw HTML notes).
    * **Arguments:** `id` (required page-id)

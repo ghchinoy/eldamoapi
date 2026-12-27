@@ -222,14 +222,15 @@ func TestIntegrationServer(t *testing.T) {
 		t.Fatal("Expected get_etymology_graph response content, got empty")
 	}
 	textGraph := resGraph.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(textGraph, "digraph etymology_lineage") {
-		t.Errorf("Expected DOT output in get_etymology_graph response, got: %s", textGraph)
-	}
 	if !strings.Contains(textGraph, "SAY") || !strings.Contains(textGraph, "indō") {
 		t.Errorf("Expected resolved real ancestors (SAY, indō) in get_etymology_graph response, got: %s", textGraph)
 	}
 	if resGraph.StructuredContent == nil {
-		t.Error("Expected dual-emit StructuredContent for get_etymology_graph, got nil")
+		t.Fatal("Expected dual-emit StructuredContent for get_etymology_graph, got nil")
+	}
+	scBytes, _ := json.Marshal(resGraph.StructuredContent)
+	if !strings.Contains(string(scBytes), "digraph etymology_lineage") {
+		t.Errorf("Expected DOT output in get_etymology_graph StructuredContent, got: %s", string(scBytes))
 	}
 }
 
@@ -1456,34 +1457,71 @@ func TestMCPPayloadSizes_SlimResponses(t *testing.T) {
 		textBytes := len(res.Content[0].(*mcp.TextContent).Text)
 		structBytes, _ := json.Marshal(out)
 		totalBytes := textBytes + len(structBytes)
-		t.Logf("enquire_lexicon(star) payload: text=%d B, structured=%d B, total=%d B (was ~767 KB)", textBytes, len(structBytes), totalBytes)
-		if totalBytes > 35_000 {
-			t.Errorf("enquire_lexicon(star) total payload = %d B, want <= 35000 B", totalBytes)
+		t.Logf("enquire_lexicon(star) default limit=%d payload: text=%d B, structured=%d B, total=%d B (was ~767 KB)", out.Count, textBytes, len(structBytes), totalBytes)
+		if out.Count != defaultSearchLimit {
+			t.Errorf("enquire_lexicon(star) default Count = %d, want %d", out.Count, defaultSearchLimit)
+		}
+		if totalBytes > 6_000 {
+			t.Errorf("enquire_lexicon(star) default total payload = %d B, want <= 6000 B", totalBytes)
+		}
+
+		// Custom limit and max clamp (100 -> 50)
+		_, out5, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{Query: "star", Limit: 5})
+		if err != nil || out5 == nil || out5.Count != 5 || out5.Total <= 50 {
+			t.Errorf("enquire_lexicon(star, limit=5) = (count=%v, total=%v, err=%v), want count=5 total>50", out5.Count, out5.Total, err)
+		}
+		_, outMax, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{Query: "star", Limit: 100})
+		if err != nil || outMax == nil || outMax.Count != maxSearchLimit {
+			t.Errorf("enquire_lexicon(star, limit=100) = (count=%v, err=%v), want clamped %d", outMax.Count, err, maxSearchLimit)
 		}
 	})
 
-	t.Run("get_word_details omits redundant HTML notes and JSON text dump", func(t *testing.T) {
+	t.Run("get_word_details keeps text concise (< 1 KiB) for MCP 2026-07-28 clients while preserving full structured notes", func(t *testing.T) {
 		var heavyID string
 		for id, w := range lexiconIndex.Words {
-			if w.Notes != "" && w.NotesCleaned != "" && len(w.NotesCleaned) > 500 {
+			if w.Notes != "" && w.NotesCleaned != "" && len(w.NotesCleaned) > 5000 {
 				heavyID = id
 				break
 			}
 		}
 		if heavyID == "" {
-			t.Skip("no entry with both notes and notes_cleaned > 500 bytes")
+			t.Skip("no entry with notes_cleaned > 5000 bytes")
 		}
-		res, out, err := getWordDetailsHandler(t.Context(), nil, GetWordDetailsArgs{ID: heavyID})
-		if err != nil || out == nil || !out.Found || out.Word == nil {
-			t.Fatalf("getWordDetailsHandler(%s) failed: %v", heavyID, err)
+
+		// Legacy / non-2026-07-28 client still receives full notes in text.
+		legacyRes, legacyOut, err := getWordDetailsHandler(t.Context(), nil, GetWordDetailsArgs{ID: heavyID})
+		if err != nil || legacyOut == nil || !legacyOut.Found || legacyOut.Word == nil {
+			t.Fatalf("getWordDetailsHandler(%s) legacy failed: %v", heavyID, err)
 		}
-		if out.Word.Notes != "" {
-			t.Errorf("WordDetail.Notes should be omitted when NotesCleaned is populated (got %d bytes)", len(out.Word.Notes))
+		if legacyOut.Word.Notes != "" {
+			t.Errorf("WordDetail.Notes should be omitted when NotesCleaned is populated (got %d bytes)", len(legacyOut.Word.Notes))
 		}
-		text := res.Content[0].(*mcp.TextContent).Text
-		if strings.Contains(text, "```json") {
+		legacyText := legacyRes.Content[0].(*mcp.TextContent).Text
+		if strings.Contains(legacyText, "```json") {
 			t.Errorf("get_word_details TextContent should not duplicate JSON block")
 		}
+		if !strings.Contains(legacyText, legacyOut.Word.NotesCleaned) {
+			t.Errorf("legacy client should still receive full notes_cleaned in TextContent")
+		}
+
+		// MCP 2026-07-28 client gets concise text (<= 1 KiB) + full verbatim structuredContent.
+		v26Req := &mcp.CallToolRequest{
+			Extra: &mcp.RequestExtra{
+				Header: http.Header{"Mcp-Protocol-Version": []string{"2026-07-28"}},
+			},
+		}
+		v26Res, v26Out, err := getWordDetailsHandler(t.Context(), v26Req, GetWordDetailsArgs{ID: heavyID})
+		if err != nil || v26Out == nil || !v26Out.Found || v26Out.Word == nil {
+			t.Fatalf("getWordDetailsHandler(%s) v26 failed: %v", heavyID, err)
+		}
+		v26Text := v26Res.Content[0].(*mcp.TextContent).Text
+		if len(v26Text) > 1024 {
+			t.Errorf("MCP 2026-07-28 get_word_details text = %d B, want <= 1024 B (avoids dual-emit duplication)", len(v26Text))
+		}
+		if v26Out.Word.NotesCleaned != legacyOut.Word.NotesCleaned {
+			t.Errorf("MCP 2026-07-28 structuredContent.word.notes_cleaned was altered/truncated")
+		}
+		t.Logf("get_word_details(%s) v26: text=%d B, notes_cleaned=%d B (no 2x duplication)", heavyID, len(v26Text), len(v26Out.Word.NotesCleaned))
 	})
 
 	t.Run("get_etymology_graph format=dot omits full graph struct", func(t *testing.T) {
