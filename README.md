@@ -2,14 +2,15 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/ghchinoy/eldamoapi)](https://github.com/ghchinoy/eldamoapi/releases)
-[![Build & Test](https://github.com/ghchinoy/eldamoapi/actions/workflows/release.yml/badge.svg)](https://github.com/ghchinoy/eldamoapi/actions)
+[![CI](https://github.com/ghchinoy/eldamoapi/actions/workflows/ci.yml/badge.svg)](https://github.com/ghchinoy/eldamoapi/actions/workflows/ci.yml)
+[![Release](https://github.com/ghchinoy/eldamoapi/actions/workflows/release.yml/badge.svg)](https://github.com/ghchinoy/eldamoapi/actions/workflows/release.yml)
 
 A high-performance, **dual-protocol agent server** written in Go, providing AI agents with immediate, structured, linguistic access to Paul Strack's [Eldamo](http://eldamo.org/) Tolkien language lexicon compilation. A single binary speaks both:
 
-* **MCP** (Model Context Protocol) — the **transactional** surface: stateless tool calls, prompts, resources, and completions at `/mcp` (canonical Streamable HTTP, with `/sse` and `/` aliases).
-* **A2A** (Agent2Agent) — the **interactional** surface: agentic *skills* (name generation, translation, neologisms) at `/a2a`.
+* **MCP** (Model Context Protocol `2026-07-28`) — the **transactional** surface: stateless tool calls, prompts, resources, completions, and **SEP-2640 Agent Skills** (`skills/list`, `skills/get`, `resources/directory/read`, SHA-256 verified `skill://` files) at `/mcp` (canonical Streamable HTTP, with `/sse` and `/` aliases).
+* **A2A** (Agent2Agent `1.0.0`) — the **interactional** surface: agentic *skills* (name generation, translation, neologisms) at `/a2a`.
 
-Both protocols are mounted on the same `net/http` mux, gated by the **same OAuth 2.1 JWT layer**, hardened by [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) (`v0.1.1`), and read the **same in-memory lexicon** (`pfstrack/eldamo v0.8.14`, 22,674 entries) loaded once at startup. The mental model: *MCP exposes the tools; A2A exposes the agent that uses them.*
+Both protocols are mounted on the same `net/http` mux, gated by the **same OAuth 2.1 JWT layer** (mandatory S256 PKCE, atomic single-use auth codes, rotating `jti` refresh tokens, fail-closed revocation), hardened by [`github.com/ghchinoy/mcpkit`](https://github.com/ghchinoy/mcpkit) (`v0.2.4`), and read the **same in-memory lexicon** (`pfstrack/eldamo v0.8.14`, 22,674 entries) loaded once at startup. The mental model: *MCP exposes the tools; A2A exposes the agent that uses them.*
 
 The server is designed for portability and serverless agility: it can be run locally as a native desktop service via either the prebuilt binaries or built from source, or deployed securely as a multi-user, OAuth-gated remote server on Google Cloud Run.
 
@@ -28,11 +29,11 @@ Get a local Eldamo server running on your machine in under 30 seconds:
 git clone https://github.com/ghchinoy/eldamoapi.git
 cd eldamoapi
 
-# 2. Start the server in local Auth Bypass mode
+# 2. Start the server in local Auth Bypass mode (no GCP credentials required)
 make run-dev
 ```
 
-The server will listen on `http://127.0.0.1:8080` with `AUTH_BYPASS=true`. You can then point your local agent (e.g. OpenCode) to `http://127.0.0.1:8080/mcp` (or the legacy `/sse` alias). See the [Developer Guide](docs/DEVELOPMENT.md) for full compilation and testing workflows.
+The server will listen on `http://127.0.0.1:8080` with `AUTH_BYPASS=true` (skipping Firebase/Firestore initialization). You can then point your local agent (e.g. OpenCode, Agent Workbench, or MCP Inspector) to `http://127.0.0.1:8080/mcp` (or the legacy `/sse` alias). For OAuth-enabled runs, copy `.env.example` to `.env` and set `JWT_SIGNING_KEY`. See the [Developer Guide](docs/DEVELOPMENT.md) for full compilation and testing workflows.
 
 
 ## 📖 Table of Contents
@@ -56,22 +57,22 @@ The server exposes specialized tools, workflow prompts, read-only resources (inc
 ### 🛠️ Tools
 
 1. **`enquire_lexicon`** (*Title:* "Search Lexicon")
-   * Performs general-purpose Tolkien linguistic search across prefix spellings and keyword glosses.
-   * **Arguments:** `query` (required), `language`, `speech`, `category`
+   * Performs diacritic-folded, relevance-ranked Tolkien linguistic search across prefix spellings, glosses, and notes, returning compact summaries (use `get_word_details` for full notes).
+   * **Arguments:** `query` (required), `language` (dataset enum + aliases like `quenya`/`sindarin`), `speech` (dataset enum + aliases like `noun`/`verb`), `category` (Eldamo semantic taxonomy code, e.g. `PW_SR`)
 2. **`get_word_details`** (*Title:* "Word Details")
-   * Fetches complete linguistic metadata, historical notes, inflections, and semantic details for an entry.
+   * Fetches complete linguistic metadata and cleaned etymology notes for an entry (omitting redundant raw HTML notes).
    * **Arguments:** `id` (required page-id)
 3. **`get_derivations`** (*Title:* "Derivation Tree")
-   * Explores the genealogical evolution of words (ancestors or descendants).
+   * Explores the genealogical evolution of words (`"ancestors"` or `"descendants"`).
    * **Arguments:** `id` (required page-id), `direction` (`"descendants"` or `"ancestors"`)
 4. **`get_root_anchors`** (*Title:* "Root Anchors")
    * Retrieves proper names (characters, places, stars, weapons) derived from a root ID.
    * **Arguments:** `id` (required page-id)
-5. **`get_etymology_graph`** (*Title:* "Etymology Graph")
-   * Traverses a bounded multi-hop etymology subgraph (roots, cognates, derivations, and proper-name anchors) for one or more seed IDs/words.
-   * **Arguments:** `ids` (required list of page-ids), `max_depth`, `max_nodes`
-6. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional)
-   * Synthesizes audio pronunciation via Kokoro-based TTS when `ELVISH_TTS_URL` is set.
+5. **`get_etymology_graph`** (*Title:* "Etymology Lineage Graph")
+   * Traverses a bounded multi-hop diachronic etymology DAG for one or more seed page IDs, returning structured JSON and/or a semantic Graphviz DOT skeleton compatible with the bundled Mithlond theme.
+   * **Arguments:** `ids` (required list of page-ids), `direction` (`"ancestors"`, `"descendants"`, `"both"`), `max_depth`, `format` (`"json"`, `"dot"`, `"both"`), `title`
+6. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional, requires `audio:generate` scope)
+   * Synthesizes audio pronunciation via Kokoro-based G2P/TTS when `ELVISH_TTS_URL` is set (`language` supports `quenya`/`sindarin` and Eldamo codes `q`/`nq`/`s`/`ns`).
 
 ### 📝 Prompts & Completions
 Standard MCP workflow prompts sharing single-source instructions with our A2A skills and `skills/` directory, backed by an MCP `CompletionHandler` for language and word-prefix suggestions:

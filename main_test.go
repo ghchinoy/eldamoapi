@@ -1507,3 +1507,117 @@ func TestMCPPayloadSizes_SlimResponses(t *testing.T) {
 		}
 	})
 }
+
+func TestCORSMiddlewareAndOAuthMetadata(t *testing.T) {
+	t.Run("preflight OPTIONS returns 204 with MCP/OAuth headers", func(t *testing.T) {
+		called := false
+		h := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodOptions, "/api/oauth/token", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("OPTIONS /api/oauth/token = %d, want 204", w.Code)
+		}
+		if called {
+			t.Error("OPTIONS preflight should not invoke inner handler")
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
+		}
+		if got := w.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "WWW-Authenticate") || !strings.Contains(got, "Mcp-Session-Id") {
+			t.Errorf("Access-Control-Expose-Headers = %q, want WWW-Authenticate and Mcp-Session-Id", got)
+		}
+	})
+
+	t.Run("RFC 8414 advertises refresh_token and honors OAUTH_AUTHORIZATION_ENDPOINT", func(t *testing.T) {
+		t.Setenv("OAUTH_AUTHORIZATION_ENDPOINT", "https://auth.example.com/consent")
+		req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+		req.Host = "mcp.example.com"
+		w := httptest.NewRecorder()
+		handleOAuthDiscovery(w, req)
+
+		var meta map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&meta); err != nil {
+			t.Fatalf("decode AS metadata: %v", err)
+		}
+		if meta["authorization_endpoint"] != "https://auth.example.com/consent" {
+			t.Errorf("authorization_endpoint = %v, want https://auth.example.com/consent", meta["authorization_endpoint"])
+		}
+		grants, _ := meta["grant_types_supported"].([]any)
+		hasRefresh := false
+		for _, g := range grants {
+			if g == "refresh_token" {
+				hasRefresh = true
+			}
+		}
+		if !hasRefresh {
+			t.Errorf("grant_types_supported = %v, want refresh_token included", grants)
+		}
+	})
+
+	t.Run("RFC 9728 PRM scopes match resource path (/mcp vs /a2a vs bare)", func(t *testing.T) {
+		cases := []struct {
+			path      string
+			wantScope string
+		}{
+			{"/.well-known/oauth-protected-resource", "agent:invoke"},
+			{"/.well-known/oauth-protected-resource/mcp", "audio:generate"},
+			{"/.well-known/oauth-protected-resource/a2a", "skill:neologism"},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Host = "candir.mithlond.com"
+			w := httptest.NewRecorder()
+			handleProtectedResourceMetadata(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d, want 200", tc.path, w.Code)
+			}
+			if !strings.Contains(w.Body.String(), tc.wantScope) {
+				t.Errorf("GET %s body missing expected scope %q: %s", tc.path, tc.wantScope, w.Body.String())
+			}
+		}
+	})
+}
+
+func TestAgentCardResource_UsesContextBaseURL(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	server := createMCPServer()
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", oauthMiddleware(transport.NewMultiplexer(func(*http.Request) *mcp.Server { return server }, nil)))
+
+	tok := makeTestToken(jwt.SigningMethodHS256, jwtSigningKey, jwt.MapClaims{
+		"sub":    "card-tester",
+		"type":   "access",
+		"scopes": []string{"lexicon:read"},
+		"exp":    time.Now().Add(time.Hour).Unix(),
+	})
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"eldamo://agent-card"}}`
+	req := httptest.NewRequest(http.MethodPost, "https://staging.example.com/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resources/read eldamo://agent-card = %d, want 200 (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "https://staging.example.com/a2a") {
+		t.Errorf("eldamo://agent-card did not derive base URL from request context: %s", w.Body.String())
+	}
+}

@@ -6,10 +6,10 @@ This document is the comprehensive manual for developers and contributors compil
 
 ## 🏗️ Workspace & Environment Configurations
 
-When compiling from source, the server initializes Firebase Auth and Google Cloud Firestore clients on startup. You **must** configure your local environment variables before starting the server.
+When running with OAuth enabled (`AUTH_BYPASS` unset), the server requires `JWT_SIGNING_KEY` and initializes Firebase Auth and Google Cloud Firestore clients on startup. For local development without GCP credentials, run with `AUTH_BYPASS=true` (`make run-dev`), which skips Firebase/Firestore initialization completely.
 
 ### 1. Local Environment Variables (`.env`)
-Create a **`.env`** file at the project root. This file is excluded from Git to protect sensitive developer credentials.
+Copy **`.env.example`** to **`.env`** at the project root and fill in values as needed. `.env` is excluded from Git to protect sensitive developer credentials.
 
 The backend evaluates the following variables on startup:
 
@@ -20,10 +20,12 @@ The backend evaluates the following variables on startup:
 | `SERVICE_NAME`| Cloud Run deployment name. | Sourced from `.env`; defaults to `eldamo-mcp-server`. |
 | `FIREBASE_PROJECT_ID` | Project ID for Firebase Admin verification. | Matches `GCP_PROJECT`. Defaults to `testingproject-19c4c`. |
 | `FIREBASE_DATABASE` | Targets specific Firestore DB instance. | Sourced from `.env`; defaults to **`mithlond-services`** (NOT `(default)`). |
-| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | Sourced from `.env`; **dynamically generated as a random 64-char hex string** (`openssl rand -hex 32`) on first deploy if missing. |
+| `JWT_SIGNING_KEY` | Cryptographic key to sign/verify stateless tokens. | **Required** whenever `AUTH_BYPASS` is not `true` (fails closed at startup). Generated as a random 64-char hex string (`openssl rand -hex 32`) on first deploy via `scripts/deploy.sh` if missing. |
 | `PORT` | HTTP listener port. | Defaults to `8080`. |
-| `AUTH_BYPASS` | (Local dev only) Set to `true` to skip JWT verification. | Defaults to unset (`false`). Never enable in production. |
+| `AUTH_BYPASS` | (Local dev only) Set to `true` to skip Firebase/Firestore initialization and JWT verification. | Defaults to unset (`false`). Never enable in production. |
 | `PUBLIC_BASE_URL` | (Optional) Overrides public `scheme://host` in OAuth/A2A discovery documents and `aud` matching. | Derived from request host (`X-Forwarded-Host` honored when `TRUSTED_PROXY_HOPS > 0`). |
+| `OAUTH_AUTHORIZATION_ENDPOINT` | (Optional) Overrides the consent SPA URL advertised in RFC 8414 `/.well-known/oauth-authorization-server`. | Defaults to `https://www.mithlond.com/mcp-auth`. |
+| `CORS_ALLOW_ORIGIN` | (Optional) Sets `Access-Control-Allow-Origin` on HTTP responses for browser MCP clients. | Defaults to `*`. |
 | `TRUSTED_PROXY_HOPS` | Number of trusted reverse-proxy hops for `X-Forwarded-For` / `X-Forwarded-Host` extraction (`mcpkit/netsec` & `authutil`). | Defaults to `0` locally; set to `1` in Cloud Run via `scripts/deploy.sh`. |
 | `CLOUD_TRACE_PROJECT` | GCP project ID for Cloud Logging `logging.googleapis.com/trace` correlation from `X-Cloud-Trace-Context`. | Auto-set to `GCP_PROJECT` in `scripts/deploy.sh`. |
 | `GOMEMLIMIT` | Go runtime soft memory limit to keep GC comfortably below the container cgroup ceiling. | Set to `440MiB` in `scripts/deploy.sh` (with `512Mi` Cloud Run RAM). |
@@ -382,7 +384,8 @@ collections exist across auth, DCR, access onboarding, and A2A state.
 | Collection | Purpose | Created by | TTL / Lifecycle |
 | :--- | :--- | :--- | :--- |
 | `authorized_users` | OAuth user authorization records (`active`, `scopes`, `roles`, `token_version`) | `eldamo-admin add/pre-register/requests approve` | Permanent |
-| `mcp_auth_codes` | Transient 5-minute PKCE authorization codes | OAuth callback handler | 5-min TTL on `expires_at`; single-use (deleted on exchange) |
+| `mcp_auth_codes` | Transient 5-minute S256 PKCE authorization codes | OAuth callback handler | 5-min TTL on `expires_at`; atomically deleted on exchange via Firestore transaction |
+| `mcp_refresh_tokens` | Single-use rotating refresh token `jti` records (`user_uid`, `client_id`, `expires_at`) | OAuth token handler | 30-day TTL on `expires_at`; atomically consumed and rotated on refresh |
 | `registered_clients` | RFC 7591 Dynamic Client Registration (DCR) client records | `POST /api/oauth/register` | 90-day TTL on `expires_at` |
 | `a2a_tasks` | A2A task state, history, and artifacts | First A2A skill request after deploy | 7-day TTL on `expiresAt` + composite index (`user` ASC, `updatedAt` DESC) |
 | `access_requests` | Pending user onboarding requests submitted from the web portal | `mithlond-web` `/mcp-auth` portal | Reviewed/approved via `eldamo-admin requests` |

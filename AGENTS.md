@@ -112,13 +112,13 @@ They complement (do not duplicate) the deep docs in `docs/`
   on every change. Its default streaming mode opens a Bubble Tea TUI and needs a
   TTY — in non-interactive shells/CI use `--wait` or `--immediate`.
 * **`make token`** mints a dev JWT (defaults `UID=dev-user`; override
-  `make token UID=alice`). The signing key must match the server's
-  `JWT_SIGNING_KEY` — always run `set -a; source .env; set +a` before
-  minting, otherwise the fallback key `"temporary-dev-signing-key-mithlond"`
-  is used and the token will be rejected by any non-dev server (Cloud Run,
-  staging, etc.). Plain `source .env` is not enough: `.env` has no `export`
-  statements, so child processes (including `go run` inside `make token`)
-  don't inherit the variable.
+  `make token UID=alice`). Both `eldamo-admin token` and `eldamo-server`
+  (when `AUTH_BYPASS != "true"`) **fail closed** if `JWT_SIGNING_KEY` is unset
+  — always run `set -a; source .env; set +a` before minting. Plain `source .env`
+  is not enough: `.env` has no `export` statements, so child processes
+  (including `go run` inside `make token`) don't inherit the variable. Also note
+  that `validateUserRevocation` fails closed on unknown UIDs, so live Cloud Run
+  checks require an active Firestore UID (e.g. `test-uid`).
 * **Trust the linter as a bug detector.** A `golangci-lint` `ineffassign`
   finding here surfaced a real auth bug (a shadowed `err` made pre-registered
   users 403). Investigate findings before silencing them; keep the **0-issue**

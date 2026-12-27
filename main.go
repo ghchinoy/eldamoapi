@@ -772,6 +772,29 @@ func claimsTelemetryMiddleware(fallback *slog.Logger) mcp.Middleware {
 	}
 }
 
+// corsMiddleware enables Cross-Origin Resource Sharing across discovery, OAuth,
+// MCP, and A2A endpoints so browser-based MCP clients (such as MCP Inspector)
+// can complete preflight checks, read WWW-Authenticate challenges, and inspect
+// Mcp-Session-Id headers. Override allowed origins via CORS_ALLOW_ORIGIN.
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowOrigin := strings.TrimSpace(os.Getenv("CORS_ALLOW_ORIGIN"))
+		if allowOrigin == "" {
+			allowOrigin = "*"
+		}
+		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, X-Mcp-Force-Sse, Last-Event-ID")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate, MCP-Protocol-Version")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -786,17 +809,21 @@ func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	baseURL := requestBaseURL(r)
+	authEndpoint := strings.TrimSpace(os.Getenv("OAUTH_AUTHORIZATION_ENDPOINT"))
+	if authEndpoint == "" {
+		authEndpoint = "https://www.mithlond.com/mcp-auth"
+	}
 
 	// Build OAuth 2.1 Server Metadata
 	metadata := map[string]any{
 		"issuer":                                baseURL,
-		"authorization_endpoint":                "https://www.mithlond.com/mcp-auth",
+		"authorization_endpoint":                authEndpoint,
 		"token_endpoint":                        fmt.Sprintf("%s/api/oauth/token", baseURL),
 		"registration_endpoint":                 fmt.Sprintf("%s/api/oauth/register", baseURL),
 		"service_documentation":                 "https://github.com/ghchinoy/eldamoapi",
 		"client_id_metadata_document_supported": true,
 		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
 	}
@@ -845,8 +872,18 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	// appended (e.g. "/sse" or "/a2a"). A bare or trailing-slash path maps to
 	// the base URL as the resource identifier.
 	resource := baseURL
+	scopes := []string{
+		"lexicon:read", "audio:generate",
+		"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
+	}
 	if suffix := strings.TrimPrefix(r.URL.Path, protectedResourceMetadataPrefix); suffix != "" && suffix != "/" {
 		resource = baseURL + suffix
+		switch {
+		case suffix == "/mcp" || suffix == "/sse":
+			scopes = []string{"lexicon:read", "audio:generate"}
+		case suffix == a2aBasePath || strings.HasPrefix(suffix, a2aBasePath+"/"):
+			scopes = []string{"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism"}
+		}
 	}
 
 	// Both /mcp, /sse (MCP), and /a2a (A2A) sit behind the same oauthMiddleware
@@ -856,7 +893,7 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	handler := sdkauth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               resource,
 		AuthorizationServers:   []string{baseURL},
-		ScopesSupported:        []string{"lexicon:read"},
+		ScopesSupported:        scopes,
 		BearerMethodsSupported: []string{"header"},
 		ResourceName:           "Eldamo Elvish Lexicon",
 	})
@@ -1211,7 +1248,14 @@ func createMCPServer() *mcp.Server {
 		Description: "Public AgentCard JSON describing agent capabilities and skills.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		card := buildExtendedAgentCard("https://candir.mithlond.com")
+		baseURL := BaseURLFromContext(ctx)
+		if baseURL == "" {
+			baseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/")
+		}
+		if baseURL == "" {
+			baseURL = eldamoWebsiteURL
+		}
+		card := buildExtendedAgentCard(baseURL)
 		data, err := json.MarshalIndent(card, "", "  ")
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal AgentCard resource: %w", err)
@@ -1484,6 +1528,11 @@ func main() {
 					"method", r.Method,
 				)
 				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
+					`Bearer realm="Mithlond", error="insufficient_scope", scope="%s", resource_metadata="%s/.well-known/oauth-protected-resource"`,
+					requiredScope,
+					requestBaseURL(r),
+				))
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{
 					"error":             "insufficient_scope",
@@ -1570,7 +1619,7 @@ func main() {
 	// transport.NewHTTPServer guarantees WriteTimeout: 0 (preserving long-lived
 	// legacy SSE streams, MCP subscriptions/listen streams, and streaming A2A
 	// LLM tasks), ReadHeaderTimeout: 10s, ReadTimeout: 30s, IdleTimeout: 120s.
-	httpServer := transport.NewHTTPServer(":"+port, mux)
+	httpServer := transport.NewHTTPServer(":"+port, corsMiddleware(mux))
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
