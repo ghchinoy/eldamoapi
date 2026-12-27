@@ -144,11 +144,29 @@ func (s *FirestoreTaskStore) Create(ctx context.Context, task *a2a.Task) (taskst
 
 // ── Update ────────────────────────────────────────────────────────────────────
 
+// checkTaskOwner enforces per-tenant task ownership. Returns ErrUnauthenticated
+// if the caller has no identity, or ErrTaskNotFound (avoiding cross-tenant task
+// ID enumeration) if the task belongs to a different user.
+func checkTaskOwner(docUser, reqUser string) error {
+	if reqUser == "" {
+		return a2a.ErrUnauthenticated
+	}
+	if docUser != reqUser {
+		return a2a.ErrTaskNotFound
+	}
+	return nil
+}
+
 // Update implements taskstore.Store.
-// Uses a Firestore transaction to enforce optimistic concurrency:
-// if req.PrevVersion doesn't match the stored version,
+// Uses a Firestore transaction to enforce owner authorization and optimistic
+// concurrency: if req.PrevVersion doesn't match the stored version,
 // ErrConcurrentModification is returned.
 func (s *FirestoreTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+	user, err := s.authenticator(ctx)
+	if err != nil || user == "" {
+		return taskstore.TaskVersionMissing, a2a.ErrUnauthenticated
+	}
+
 	taskJSON, err := marshalTask(req.Task)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
@@ -171,6 +189,10 @@ func (s *FirestoreTaskStore) Update(ctx context.Context, req *taskstore.UpdateRe
 			return fmt.Errorf("decode task doc: %w", err)
 		}
 
+		if ownerErr := checkTaskOwner(stored.User, user); ownerErr != nil {
+			return ownerErr
+		}
+
 		current := taskstore.TaskVersion(stored.Version)
 		if req.PrevVersion != taskstore.TaskVersionMissing && current != req.PrevVersion {
 			return taskstore.ErrConcurrentModification
@@ -188,8 +210,13 @@ func (s *FirestoreTaskStore) Update(ctx context.Context, req *taskstore.UpdateRe
 
 // ── Get ───────────────────────────────────────────────────────────────────────
 
-// Get implements taskstore.Store.
+// Get implements taskstore.Store with owner authorization.
 func (s *FirestoreTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+	user, err := s.authenticator(ctx)
+	if err != nil || user == "" {
+		return nil, a2a.ErrUnauthenticated
+	}
+
 	snap, err := s.coll().Doc(string(taskID)).Get(ctx)
 	if err != nil {
 		if isFirestoreNotFound(err) {
@@ -201,6 +228,10 @@ func (s *FirestoreTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*tasks
 	var doc a2aTaskDoc
 	if err = snap.DataTo(&doc); err != nil {
 		return nil, fmt.Errorf("decode task doc %s: %w", taskID, err)
+	}
+
+	if ownerErr := checkTaskOwner(doc.User, user); ownerErr != nil {
+		return nil, ownerErr
 	}
 
 	task, err := unmarshalTask(doc.TaskJSON)

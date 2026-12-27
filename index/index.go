@@ -5,8 +5,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"regexp"
+	"sort"
 	"strings"
+	"unicode"
 )
 
 // FlatWord represents a preprocessed Eldamo entry
@@ -43,11 +44,21 @@ type TrieNode struct {
 	WordIDs  []string
 }
 
-// Insert inserts a word and its corresponding ID into the Trie
+// Insert inserts a word and its corresponding ID into the Trie using diacritic folding.
 func (n *TrieNode) Insert(word string, wordID string) {
+	folded := FoldDiacritics(word)
+	if folded == "" {
+		return
+	}
+	n.insertFolded(folded, wordID)
+	if stripped := stripWordMarkers(folded); stripped != "" && stripped != folded {
+		n.insertFolded(stripped, wordID)
+	}
+}
+
+func (n *TrieNode) insertFolded(folded string, wordID string) {
 	curr := n
-	normalized := strings.ToLower(word)
-	for _, char := range normalized {
+	for _, char := range folded {
 		if curr.Children == nil {
 			curr.Children = make(map[rune]*TrieNode)
 		}
@@ -59,21 +70,37 @@ func (n *TrieNode) Insert(word string, wordID string) {
 	curr.WordIDs = append(curr.WordIDs, wordID)
 }
 
-// CollectIDs recursively gathers all word IDs at and below this node
+// CollectIDs recursively gathers all word IDs at and below this node using a
+// single shared slice accumulator to avoid per-node allocations.
 func (n *TrieNode) CollectIDs() []string {
 	var ids []string
-	ids = append(ids, n.WordIDs...)
+	n.collectIDsInto(&ids)
+	return ids
+}
+
+func (n *TrieNode) collectIDsInto(out *[]string) {
+	*out = append(*out, n.WordIDs...)
 	for _, child := range n.Children {
-		ids = append(ids, child.CollectIDs()...)
+		child.collectIDsInto(out)
+	}
+}
+
+// SearchPrefix searches the Trie for a diacritic-folded prefix and returns matching word IDs.
+func (n *TrieNode) SearchPrefix(prefix string) []string {
+	folded := FoldDiacritics(strings.TrimSpace(prefix))
+	if folded == "" {
+		return nil
+	}
+	ids := n.searchPrefixFolded(folded)
+	if stripped := stripWordMarkers(folded); stripped != "" && stripped != folded {
+		ids = append(ids, n.searchPrefixFolded(stripped)...)
 	}
 	return ids
 }
 
-// SearchPrefix searches the Trie for a prefix and returns matching word IDs
-func (n *TrieNode) SearchPrefix(prefix string) []string {
+func (n *TrieNode) searchPrefixFolded(folded string) []string {
 	curr := n
-	normalized := strings.ToLower(prefix)
-	for _, char := range normalized {
+	for _, char := range folded {
 		if curr.Children == nil {
 			return nil
 		}
@@ -86,6 +113,18 @@ func (n *TrieNode) SearchPrefix(prefix string) []string {
 	return curr.CollectIDs()
 }
 
+// wordSearchMeta holds precomputed diacritic-folded fields and static tier
+// weights so search result ranking runs in microseconds without re-folding.
+type wordSearchMeta struct {
+	foldedWord    string
+	strippedWord  string
+	foldedGloss   string
+	foldedNGloss  string
+	glossSegments []string
+	eraScore      int
+	speechScore   int
+}
+
 // Index holds the fully-parsed lexicon and the in-memory indexes
 type Index struct {
 	Words        map[string]*FlatWord // Fast lookup by word ID
@@ -93,30 +132,100 @@ type Index struct {
 	InvertedMap  map[string][]string  // Keyword -> List of Word IDs
 	DerivsSource map[string][]string  // Ancestor mapping: WordID -> List of source root IDs
 	DerivsTarget map[string][]string  // Descendant mapping: WordID -> List of derived word IDs
+
+	searchMeta  map[string]wordSearchMeta
+	languages   map[string]bool
+	speeches    map[string]bool
+	categories  map[string]bool
+	langList    []string
+	speechList  []string
+	catList     []string
 }
 
-var (
-	nonAlphanumericRegex = regexp.MustCompile(`[^a-z0-9]+`)
-	stopWords            = map[string]bool{
-		"the": true, "a": true, "an": true, "and": true, "or": true, "but": true,
-		"of": true, "to": true, "in": true, "on": true, "at": true, "for": true,
-		"with": true, "by": true, "from": true, "is": true, "it": true, "this": true,
-	}
-)
+var stopWords = map[string]bool{
+	"the": true, "a": true, "an": true, "and": true, "or": true, "but": true,
+	"of": true, "to": true, "in": true, "on": true, "at": true, "for": true,
+	"with": true, "by": true, "from": true, "is": true, "it": true, "this": true,
+}
 
-// tokenize normalizes and splits a string into search-friendly keywords
+// tokenize folds diacritics and splits text on Unicode non-alphanumeric
+// boundaries into search-friendly keywords without regex overhead.
 func tokenize(text string) []string {
-	normalized := strings.ToLower(text)
-	cleaned := nonAlphanumericRegex.ReplaceAllString(normalized, " ")
-	words := strings.Fields(cleaned)
+	folded := FoldDiacritics(text)
 	var tokens []string
-	for _, w := range words {
-		w = strings.TrimSpace(w)
+	start := -1
+	for i, r := range folded {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if start == -1 {
+				start = i
+			}
+		} else if start != -1 {
+			w := folded[start:i]
+			if len(w) > 1 && !stopWords[w] {
+				tokens = append(tokens, w)
+			}
+			start = -1
+		}
+	}
+	if start != -1 {
+		w := folded[start:]
 		if len(w) > 1 && !stopWords[w] {
 			tokens = append(tokens, w)
 		}
 	}
 	return tokens
+}
+
+func splitGlossSegments(glosses ...string) []string {
+	var segs []string
+	for _, g := range glosses {
+		if g == "" {
+			continue
+		}
+		parts := strings.FieldsFunc(g, func(r rune) bool {
+			return r == ',' || r == ';' || r == '/' || r == '(' || r == ')' || r == '[' || r == ']'
+		})
+		for _, p := range parts {
+			p = strings.TrimSpace(strings.Trim(p, `"'*?!.`))
+			if p == "" {
+				continue
+			}
+			segs = append(segs, p)
+			if trimmed, ok := strings.CutPrefix(p, "to "); ok {
+				if trimmed = strings.TrimSpace(trimmed); trimmed != "" {
+					segs = append(segs, trimmed)
+				}
+			}
+		}
+	}
+	return segs
+}
+
+func languageEraScore(lang string) int {
+	switch strings.ToLower(lang) {
+	case "q", "s", "p":
+		return 40
+	case "nq", "ns", "np", "t", "ad":
+		return 30
+	case "mq", "n", "mp", "on", "os", "aq":
+		return 15
+	case "eq", "g", "ep", "en", "ilk", "eilk":
+		return 5
+	default:
+		return 10
+	}
+}
+
+func speechTierScore(speech string) int {
+	switch strings.ToLower(speech) {
+	case "n", "noun", "vb", "verb", "adj", "adjective", "root", "adv", "adverb",
+		"masc-name", "fem-name", "place-name", "proper-name", "collective-name", "family-name":
+		return 10
+	case "phonetic-rule", "phoneme", "phonetic-group", "phonetics", "grammar":
+		return -10
+	default:
+		return 0
+	}
 }
 
 // NewIndex reads and processes the preprocessed JSONL file
@@ -127,6 +236,10 @@ func NewIndex(jsonData []byte) (*Index, error) {
 		InvertedMap:  make(map[string][]string),
 		DerivsSource: make(map[string][]string),
 		DerivsTarget: make(map[string][]string),
+		searchMeta:   make(map[string]wordSearchMeta),
+		languages:    make(map[string]bool),
+		speeches:     make(map[string]bool),
+		categories:   make(map[string]bool),
 	}
 
 	var orderedWords []*FlatWord
@@ -155,15 +268,38 @@ func NewIndex(jsonData []byte) (*Index, error) {
 		w := &word
 		orderedWords = append(orderedWords, w)
 
-		// 1. Map by ID and form lookup tables (for second-pass derivation resolution)
+		// 1. Map by ID, track distinct filter values, and precompute search metadata.
 		idx.Words[w.ID] = w
+		if w.Language != "" {
+			idx.languages[strings.ToLower(w.Language)] = true
+		}
+		if w.Speech != "" {
+			idx.speeches[strings.ToLower(w.Speech)] = true
+		}
+		if w.Category != "" {
+			idx.categories[strings.ToUpper(w.Category)] = true
+		}
+
+		foldedWord := FoldDiacritics(w.Word)
+		foldedGloss := FoldDiacritics(w.Gloss)
+		foldedNGloss := FoldDiacritics(w.NGloss)
+		idx.searchMeta[w.ID] = wordSearchMeta{
+			foldedWord:    foldedWord,
+			strippedWord:  stripWordMarkers(foldedWord),
+			foldedGloss:   foldedGloss,
+			foldedNGloss:  foldedNGloss,
+			glossSegments: splitGlossSegments(foldedGloss, foldedNGloss),
+			eraScore:      languageEraScore(w.Language),
+			speechScore:   speechTierScore(w.Speech),
+		}
+
 		if w.Word != "" {
 			byWord[w.Word] = append(byWord[w.Word], w)
 			lower := strings.ToLower(w.Word)
 			byWordLower[lower] = append(byWordLower[lower], w)
 		}
 
-		// 2. Insert into Trie
+		// 2. Insert into Trie (diacritic-folded)
 		idx.Trie.Insert(w.Word, w.ID)
 
 		// 3. Tokenize for Inverted Index
@@ -180,6 +316,11 @@ func NewIndex(jsonData []byte) (*Index, error) {
 			}
 		}
 	}
+
+	// Build sorted slices of distinct filter values for schema generation & validation.
+	idx.langList = sortedKeys(idx.languages)
+	idx.speechList = sortedKeys(idx.speeches)
+	idx.catList = sortedKeys(idx.categories)
 
 	// 4. Second pass: populate derivation maps now that all word IDs and forms are known.
 	// In Eldamo's schema, word.Derivs lists ancestor forms (what word derives FROM),
@@ -364,44 +505,228 @@ func ancestorCandidateScore(child, cand *FlatWord) int {
 	return score
 }
 
-// SearchPrefix retrieves words whose spellings begin with the prefix, filtered optional constraints
-func (idx *Index) SearchPrefix(prefix string, lang, speech, category string) []*FlatWord {
-	wordIDs := idx.Trie.SearchPrefix(prefix)
-	return idx.filterAndHydrate(wordIDs, lang, speech, category)
+// Languages returns the sorted list of distinct language codes in the index.
+func (idx *Index) Languages() []string {
+	out := make([]string, len(idx.langList))
+	copy(out, idx.langList)
+	return out
 }
 
-// SearchKeyword executes a full-text multi-word query across the inverted index
+// Speeches returns the sorted list of distinct part-of-speech codes in the index.
+func (idx *Index) Speeches() []string {
+	out := make([]string, len(idx.speechList))
+	copy(out, idx.speechList)
+	return out
+}
+
+// Categories returns the sorted list of distinct category codes in the index.
+func (idx *Index) Categories() []string {
+	out := make([]string, len(idx.catList))
+	copy(out, idx.catList)
+	return out
+}
+
+// HasLanguage reports whether the normalized language code exists in the index.
+func (idx *Index) HasLanguage(code string) bool {
+	return idx.languages[strings.ToLower(strings.TrimSpace(code))]
+}
+
+// HasSpeech reports whether the speech code exists in the index.
+func (idx *Index) HasSpeech(code string) bool {
+	return idx.speeches[strings.ToLower(strings.TrimSpace(code))]
+}
+
+// HasCategory reports whether the category code exists in the index.
+func (idx *Index) HasCategory(code string) bool {
+	return idx.categories[strings.ToUpper(strings.TrimSpace(code))]
+}
+
+// ResolveLanguage normalizes a user-supplied language filter, preserving direct
+// dataset codes and mapping human-readable aliases (e.g. "quenya" -> "q").
+func (idx *Index) ResolveLanguage(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if idx.HasLanguage(trimmed) {
+		return strings.ToLower(trimmed)
+	}
+	return NormalizeLanguage(trimmed)
+}
+
+// ResolveSpeech normalizes a user-supplied part-of-speech filter, preserving
+// direct dataset codes (such as synthetic "noun" in unit fixtures) and mapping
+// English names (e.g. "noun" -> "n", "verb" -> "vb") on real Eldamo datasets.
+func (idx *Index) ResolveSpeech(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if idx.HasSpeech(trimmed) {
+		return strings.ToLower(trimmed)
+	}
+	return NormalizeSpeech(trimmed)
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Search combines diacritic-folded keyword search and prefix spelling search,
+// deduplicating and ranking results by field relevance and linguistic era tier.
+func (idx *Index) Search(query, lang, speech, category string) []*FlatWord {
+	resolvedLang := idx.ResolveLanguage(lang)
+	resolvedSpeech := idx.ResolveSpeech(speech)
+	resolvedCat := NormalizeCategory(category)
+
+	seen := make(map[string]bool)
+	var ids []string
+
+	for _, id := range idx.keywordMatchIDs(query) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range idx.Trie.SearchPrefix(query) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	words := idx.filterAndHydrate(ids, resolvedLang, resolvedSpeech, resolvedCat)
+	idx.rankResults(query, words)
+	return words
+}
+
+// SearchPrefix retrieves words whose diacritic-folded spellings begin with the
+// prefix, filtered by optional constraints and ranked by relevance.
+func (idx *Index) SearchPrefix(prefix string, lang, speech, category string) []*FlatWord {
+	wordIDs := idx.Trie.SearchPrefix(prefix)
+	words := idx.filterAndHydrate(wordIDs, idx.ResolveLanguage(lang), idx.ResolveSpeech(speech), NormalizeCategory(category))
+	idx.rankResults(prefix, words)
+	return words
+}
+
+// SearchKeyword executes a diacritic-folded full-text multi-word query across
+// the inverted index, intersecting smallest posting lists first and ranking
+// matches by field relevance and linguistic era.
 func (idx *Index) SearchKeyword(query string, lang, speech, category string) []*FlatWord {
+	matchIDs := idx.keywordMatchIDs(query)
+	if len(matchIDs) == 0 {
+		return nil
+	}
+	words := idx.filterAndHydrate(matchIDs, idx.ResolveLanguage(lang), idx.ResolveSpeech(speech), NormalizeCategory(category))
+	idx.rankResults(query, words)
+	return words
+}
+
+func (idx *Index) keywordMatchIDs(query string) []string {
 	tokens := tokenize(query)
 	if len(tokens) == 0 {
 		return nil
 	}
 
-	// Find the intersection of word IDs matching all query tokens
-	var matchIDs []string
-	first := true
-
+	postings := make([][]string, 0, len(tokens))
 	for _, token := range tokens {
 		ids, found := idx.InvertedMap[token]
-		if !found {
-			// If one of our search keywords yields zero matches, the intersection is empty
+		if !found || len(ids) == 0 {
 			return nil
 		}
+		postings = append(postings, ids)
+	}
 
-		if first {
-			matchIDs = make([]string, len(ids))
-			copy(matchIDs, ids)
-			first = false
-		} else {
-			matchIDs = intersect(matchIDs, ids)
+	// Intersect smallest posting list first to minimize memory and CPU work.
+	sort.Slice(postings, func(i, j int) bool {
+		return len(postings[i]) < len(postings[j])
+	})
+
+	matchIDs := make([]string, len(postings[0]))
+	copy(matchIDs, postings[0])
+	for i := 1; i < len(postings) && len(matchIDs) > 0; i++ {
+		matchIDs = intersect(matchIDs, postings[i])
+	}
+	return matchIDs
+}
+
+func (idx *Index) rankResults(query string, words []*FlatWord) {
+	if len(words) <= 1 {
+		return
+	}
+	foldedQuery := FoldDiacritics(strings.TrimSpace(query))
+	strippedQuery := stripWordMarkers(foldedQuery)
+	tokens := tokenize(query)
+
+	scores := make([]int, len(words))
+	for i, w := range words {
+		scores[i] = idx.scoreWord(w, foldedQuery, strippedQuery, tokens)
+	}
+
+	// Pair indices so sort.Slice compares precomputed scores without map lookups.
+	order := make([]int, len(words))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		ai, bj := order[i], order[j]
+		if scores[ai] != scores[bj] {
+			return scores[ai] > scores[bj]
 		}
+		wa, wb := words[ai], words[bj]
+		if len(wa.Word) != len(wb.Word) {
+			return len(wa.Word) < len(wb.Word)
+		}
+		return wa.ID < wb.ID
+	})
 
-		if len(matchIDs) == 0 {
-			break
+	sorted := make([]*FlatWord, len(words))
+	for i, origIdx := range order {
+		sorted[i] = words[origIdx]
+	}
+	copy(words, sorted)
+}
+
+func (idx *Index) scoreWord(w *FlatWord, foldedQuery, strippedQuery string, tokens []string) int {
+	meta := idx.searchMeta[w.ID]
+	score := meta.eraScore + meta.speechScore
+
+	if foldedQuery != "" {
+		if meta.foldedWord == foldedQuery || (strippedQuery != "" && meta.strippedWord == strippedQuery) {
+			return score + 1000
+		}
+		for _, seg := range meta.glossSegments {
+			if seg == foldedQuery || (strippedQuery != "" && seg == strippedQuery) {
+				return score + 750
+			}
+		}
+		if strings.HasPrefix(meta.foldedWord, foldedQuery) || (strippedQuery != "" && strings.HasPrefix(meta.strippedWord, strippedQuery)) {
+			return score + 500
 		}
 	}
 
-	return idx.filterAndHydrate(matchIDs, lang, speech, category)
+	if len(tokens) > 0 {
+		headText := meta.foldedWord + " " + meta.foldedGloss + " " + meta.foldedNGloss
+		matchedHead := 0
+		for _, tok := range tokens {
+			if strings.Contains(headText, tok) {
+				matchedHead++
+			}
+		}
+		if matchedHead == len(tokens) {
+			return score + 300
+		}
+		if matchedHead > 0 {
+			return score + 150
+		}
+	}
+
+	return score + 50
 }
 
 // GetWord retrieves a single word by its page-id

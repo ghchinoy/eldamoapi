@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -578,5 +582,252 @@ func TestHandleTokenExchange_IssuerIgnoresUntrustedXForwardedHost(t *testing.T) 
 	claims := parsed.Claims.(jwt.MapClaims)
 	if gotIss, _ := claims["iss"].(string); gotIss != "https://candir.mithlond.com" {
 		t.Errorf("issued JWT iss = %q, want %q (must ignore untrusted X-Forwarded-Host)", gotIss, "https://candir.mithlond.com")
+	}
+}
+
+func TestPKCEValidationAndCallbackEnforcement(t *testing.T) {
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	validChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	if !isValidPKCEChallenge(validChallenge) {
+		t.Fatalf("isValidPKCEChallenge(%q) = false, want true", validChallenge)
+	}
+	if !verifyPKCEVerifier(verifier, validChallenge) {
+		t.Fatal("verifyPKCEVerifier(valid) = false, want true")
+	}
+	if verifyPKCEVerifier("wrong-verifier", validChallenge) {
+		t.Fatal("verifyPKCEVerifier(wrong) = true, want false")
+	}
+	for _, bad := range []string{"", "short", "contains spaces and is long enough to exceed 43 chars!!", validChallenge + "="} {
+		if isValidPKCEChallenge(bad) {
+			t.Errorf("isValidPKCEChallenge(%q) = true, want false", bad)
+		}
+	}
+
+	// handleAuthCallback must reject missing PKCE challenge and plain method with 400.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing code_challenge", `{"id_token":"tok","client_id":"https://c.example/meta.json","redirect_uri":"http://127.0.0.1:9000/cb"}`},
+		{"plain code_challenge_method", `{"id_token":"tok","client_id":"https://c.example/meta.json","redirect_uri":"http://127.0.0.1:9000/cb","code_challenge":"` + validChallenge + `","code_challenge_method":"plain"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/oauth/callback", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handleAuthCallback(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("handleAuthCallback(%s) = %d, want 400 (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleTokenExchange_AtomicAuthCodeAndPKCE(t *testing.T) {
+	origRedeem := redeemAuthCode
+	origLookup := lookupUser
+	origStore := storeRefreshToken
+	t.Cleanup(func() {
+		redeemAuthCode = origRedeem
+		lookupUser = origLookup
+		storeRefreshToken = origStore
+	})
+
+	verifier := "test-pkce-verifier-0123456789abcdef0123456789abcdef"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	lookupUser = func(_ context.Context, uid string) (*User, error) {
+		return &User{UID: uid, Active: true, Roles: []string{"user"}, Scopes: []string{"lexicon:read"}, TokenVersion: 1}, nil
+	}
+	storeRefreshToken = func(_ context.Context, _, _, _ string, _ time.Time) error { return nil }
+
+	t.Run("rejects missing code_verifier before redemption", func(t *testing.T) {
+		called := false
+		redeemAuthCode = func(_ context.Context, _ string) (map[string]any, error) {
+			called = true
+			return nil, errAuthCodeNotFound
+		}
+		form := url.Values{
+			"grant_type": {"authorization_code"},
+			"code":       {"code-1"},
+			"client_id":  {"client-a"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		handleTokenExchange(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("missing code_verifier = %d, want 400", w.Code)
+		}
+		if called {
+			t.Error("redeemAuthCode was called despite missing code_verifier")
+		}
+	})
+
+	t.Run("rejects stored code with empty code_challenge (no PKCE downgrade)", func(t *testing.T) {
+		redeemAuthCode = func(_ context.Context, _ string) (map[string]any, error) {
+			return map[string]any{
+				"client_id":      "client-a",
+				"user_uid":       "alice",
+				"redirect_uri":   "http://127.0.0.1/cb",
+				"code_challenge": "",
+				"expires_at":     time.Now().Add(5 * time.Minute),
+			}, nil
+		}
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {"code-empty-challenge"},
+			"client_id":     {"client-a"},
+			"redirect_uri":  {"http://127.0.0.1/cb"},
+			"code_verifier": {verifier},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		handleTokenExchange(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("empty stored challenge = %d, want 400 (body: %s)", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("concurrent single-use redemption allows exactly one winner", func(t *testing.T) {
+		var mu sync.Mutex
+		codes := map[string]map[string]any{
+			"once-code": {
+				"client_id":      "client-a",
+				"user_uid":       "alice",
+				"redirect_uri":   "http://127.0.0.1/cb",
+				"code_challenge": challenge,
+				"expires_at":     time.Now().Add(5 * time.Minute),
+			},
+		}
+		redeemAuthCode = func(_ context.Context, c string) (map[string]any, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			d, ok := codes[c]
+			if !ok {
+				return nil, errAuthCodeNotFound
+			}
+			delete(codes, c)
+			return d, nil
+		}
+
+		const workers = 10
+		var successes atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				form := url.Values{
+					"grant_type":    {"authorization_code"},
+					"code":          {"once-code"},
+					"client_id":     {"client-a"},
+					"redirect_uri":  {"http://127.0.0.1/cb"},
+					"code_verifier": {verifier},
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/oauth/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				w := httptest.NewRecorder()
+				handleTokenExchange(w, req)
+				if w.Code == http.StatusOK {
+					successes.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := successes.Load(); got != 1 {
+			t.Errorf("concurrent single-use code redemptions succeeded %d times, want exactly 1", got)
+		}
+	})
+}
+
+func TestHandleTokenExchange_RefreshClientBindingAndRotation(t *testing.T) {
+	origLookup := lookupUser
+	origStore := storeRefreshToken
+	origConsume := consumeRefreshToken
+	t.Cleanup(func() {
+		lookupUser = origLookup
+		storeRefreshToken = origStore
+		consumeRefreshToken = origConsume
+	})
+
+	lookupUser = func(_ context.Context, uid string) (*User, error) {
+		return &User{UID: uid, Active: true, Roles: []string{"user"}, Scopes: []string{"lexicon:read"}, TokenVersion: 1}, nil
+	}
+
+	var mu sync.Mutex
+	activeJTIs := map[string]string{} // jti -> clientID
+	storeRefreshToken = func(_ context.Context, jti, _, clientID string, _ time.Time) error {
+		mu.Lock()
+		defer mu.Unlock()
+		activeJTIs[jti] = clientID
+		return nil
+	}
+	consumeRefreshToken = func(_ context.Context, jti, _, clientID string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		cid, ok := activeJTIs[jti]
+		if !ok || cid != clientID {
+			return errRefreshTokenNotFound
+		}
+		delete(activeJTIs, jti)
+		return nil
+	}
+
+	user := &User{UID: "alice", Active: true, Scopes: []string{"lexicon:read"}, Roles: []string{"user"}, TokenVersion: 1}
+	rt1, jti1, exp1, err := generateRefreshJWT(user, "client-a", "https://candir.mithlond.com", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("generateRefreshJWT failed: %v", err)
+	}
+	_ = storeRefreshToken(context.Background(), jti1, user.UID, "client-a", exp1)
+
+	postRefresh := func(rt, reqClientID string) *httptest.ResponseRecorder {
+		form := url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {rt},
+		}
+		if reqClientID != "" {
+			form.Set("client_id", reqClientID)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		handleTokenExchange(w, req)
+		return w
+	}
+
+	// 1. Mismatched client_id is rejected before consuming the JTI.
+	wMismatch := postRefresh(rt1, "client-evil")
+	if wMismatch.Code != http.StatusBadRequest || !strings.Contains(wMismatch.Body.String(), "Client ID mismatch") {
+		t.Fatalf("refresh with mismatched client_id = %d (%s), want 400 Client ID mismatch", wMismatch.Code, wMismatch.Body.String())
+	}
+
+	// 2. First valid exchange succeeds and rotates to rt2.
+	w1 := postRefresh(rt1, "client-a")
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first valid refresh = %d (%s), want 200", w1.Code, w1.Body.String())
+	}
+	var resp1 TokenResponse
+	if err := json.NewDecoder(w1.Body).Decode(&resp1); err != nil {
+		t.Fatalf("decode resp1: %v", err)
+	}
+	if resp1.RefreshToken == "" || resp1.RefreshToken == rt1 {
+		t.Fatalf("expected rotated refresh token, got %q", resp1.RefreshToken)
+	}
+
+	// 3. Replaying rt1 is rejected!
+	wReplay := postRefresh(rt1, "client-a")
+	if wReplay.Code != http.StatusBadRequest {
+		t.Fatalf("replayed refresh token = %d (%s), want 400 invalid_grant", wReplay.Code, wReplay.Body.String())
+	}
+
+	// 4. Using rotated rt2 succeeds.
+	w2 := postRefresh(resp1.RefreshToken, "client-a")
+	if w2.Code != http.StatusOK {
+		t.Fatalf("rotated refresh token rt2 = %d (%s), want 200", w2.Code, w2.Body.String())
 	}
 }

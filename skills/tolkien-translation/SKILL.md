@@ -17,7 +17,7 @@ Follow this multi-step workflow to produce grammatically valid, Tolkien-accurate
 ### Step 1: Lexicon Sourcing
 Identify the core semantic concepts in the English phrase and use `enquire_lexicon` to find candidate Elvish words.
 * Filter by language (`q` for Quenya, `s` for Sindarin) to prevent blending dialects.
-* Look for primary words in Tolkien's later writings (marked with `category: "primary"`), prioritizing them over early Gnomish or Qenya lexicon words unless no later alternative exists.
+* Prioritize late-conception canonical entries (`language: "q"` for Quenya, `language: "s"` for Sindarin, or `nq`/`ns` for Neo-Elvish) over early Gnomish (`g`) or Qenya (`eq`) entries unless no later alternative exists.
 
 ### Step 2: Part-of-Speech & Inflection Analysis
 Determine the required part-of-speech and grammatical inflections:

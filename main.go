@@ -23,6 +23,7 @@ import (
 	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
+	"github.com/google/jsonschema-go/jsonschema"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -49,10 +50,10 @@ func boolPtr(v bool) *bool { return &v }
 var lexiconIndex *index.Index
 
 type EnquireLexiconArgs struct {
-	Query    string `json:"query" jsonschema:"The keyword or prefix to search for (e.g., 'star', 'flower', 'elendil', 'elen')"`
-	Language string `json:"language,omitempty" jsonschema:"Optional language code (e.g., 'q' for Quenya, 's' for Sindarin, 'pc' for Primitive Elvish, 'on' for Old Noldorin)"`
-	Speech   string `json:"speech,omitempty" jsonschema:"Optional part of speech filter (e.g., 'noun', 'verb', 'adjective', 'proper-name')"`
-	Category string `json:"category,omitempty" jsonschema:"Optional category/era filter (e.g., 'neo', 'primary', 'root')"`
+	Query    string `json:"query" jsonschema:"The keyword or prefix to search for (diacritic-insensitive, e.g., 'star', 'flower', 'elendil', 'namarie')."`
+	Language string `json:"language,omitempty" jsonschema:"Optional Eldamo language code (e.g., 'q' Quenya, 'nq' Neo-Quenya, 's' Sindarin, 'ns' Neo-Sindarin, 'p' Primitive Elvish, 'n' Noldorin, 't' Telerin, 'ad' Adunaic). Common names like 'quenya' or 'sindarin' are also normalized."`
+	Speech   string `json:"speech,omitempty" jsonschema:"Optional part-of-speech code (e.g., 'n' noun, 'vb' verb, 'adj' adjective, 'adv' adverb, 'root', 'phrase', 'masc-name', 'fem-name', 'place-name', 'proper-name', 'suf', 'pref'). English names like 'noun' or 'verb' are also normalized."`
+	Category string `json:"category,omitempty" jsonschema:"Optional Eldamo semantic taxonomy category code (e.g., 'PW_SR' Stars, 'AN_BI' Birds, 'GR_PN' Pronouns). Use language='nq'/'ns' for Neo-Elvish or speech='root' for roots."`
 }
 
 type GetWordDetailsArgs struct {
@@ -61,7 +62,7 @@ type GetWordDetailsArgs struct {
 
 type GetDerivationsArgs struct {
 	ID        string `json:"id" jsonschema:"The unique page-id of the word (e.g., '218765')"`
-	Direction string `json:"direction,omitempty" jsonschema:"The direction of derivation: 'ancestors' (what this word was derived from) or 'descendants' (what words were derived from this word). Defaults to 'descendants'"`
+	Direction string `json:"direction,omitempty" jsonschema:"The direction of derivation: 'ancestors' (what this word was derived from) or 'descendants' (what words were derived from this word). Defaults to 'descendants'."`
 }
 
 type GetRootAnchorsArgs struct {
@@ -94,31 +95,158 @@ type RenderElvishAudioResult struct {
 	AudioURL          string  `json:"audio_url"`
 }
 
+// LexiconEntrySummary is a compact projection of index.FlatWord used by list
+// tools (enquire_lexicon, get_derivations, get_root_anchors) that omits raw
+// HTML and multi-KB etymology notes to keep MCP responses small. Full notes
+// are available via get_word_details(id) or eldamo://word/{id}.
+type LexiconEntrySummary struct {
+	ID         string   `json:"id"`
+	Word       string   `json:"word"`
+	Language   string   `json:"language"`
+	Speech     string   `json:"speech"`
+	Gloss      string   `json:"gloss,omitempty"`
+	NGloss     string   `json:"ngloss,omitempty"`
+	Stem       string   `json:"stem,omitempty"`
+	Tengwar    string   `json:"tengwar,omitempty"`
+	Category   string   `json:"category,omitempty"`
+	Mark       string   `json:"mark,omitempty"`
+	Vetted     string   `json:"vetted,omitempty"`
+	Derivs     []string `json:"derivs,omitempty"`
+	Precursors []string `json:"precursors,omitempty"`
+}
+
+// WordDetail is the structured detail view for get_word_details. It includes
+// all metadata and plain-text notes_cleaned while omitting redundant raw HTML
+// notes whenever notes_cleaned is populated.
+type WordDetail struct {
+	ID           string   `json:"id"`
+	Word         string   `json:"word"`
+	Language     string   `json:"language"`
+	Speech       string   `json:"speech"`
+	Gloss        string   `json:"gloss,omitempty"`
+	NGloss       string   `json:"ngloss,omitempty"`
+	Orthography  string   `json:"orthography,omitempty"`
+	Stem         string   `json:"stem,omitempty"`
+	Tengwar      string   `json:"tengwar,omitempty"`
+	Category     string   `json:"category,omitempty"`
+	Created      string   `json:"created,omitempty"`
+	From         string   `json:"from,omitempty"`
+	Mark         string   `json:"mark,omitempty"`
+	NeoVersion   string   `json:"neo_version,omitempty"`
+	Order        int      `json:"order,omitempty"`
+	PhoneCol     int      `json:"phone_col,omitempty"`
+	PhoneRow     int      `json:"phone_row,omitempty"`
+	Rule         string   `json:"rule,omitempty"`
+	Vetted       string   `json:"vetted,omitempty"`
+	Notes        string   `json:"notes,omitempty"`
+	NotesCleaned string   `json:"notes_cleaned,omitempty"`
+	Refs         []string `json:"refs,omitempty"`
+	Derivs       []string `json:"derivs,omitempty"`
+	Precursors   []string `json:"precursors,omitempty"`
+}
+
+func summarizeWord(w *index.FlatWord) *LexiconEntrySummary {
+	if w == nil {
+		return nil
+	}
+	return &LexiconEntrySummary{
+		ID:         w.ID,
+		Word:       w.Word,
+		Language:   w.Language,
+		Speech:     w.Speech,
+		Gloss:      w.Gloss,
+		NGloss:     w.NGloss,
+		Stem:       w.Stem,
+		Tengwar:    w.Tengwar,
+		Category:   w.Category,
+		Mark:       w.Mark,
+		Vetted:     w.Vetted,
+		Derivs:     w.Derivs,
+		Precursors: w.Precursors,
+	}
+}
+
+func summarizeWords(words []*index.FlatWord) []*LexiconEntrySummary {
+	out := make([]*LexiconEntrySummary, 0, len(words))
+	for _, w := range words {
+		out = append(out, summarizeWord(w))
+	}
+	return out
+}
+
+func wordDetailFromFlat(w *index.FlatWord) *WordDetail {
+	if w == nil {
+		return nil
+	}
+	rawNotes := ""
+	if w.NotesCleaned == "" {
+		rawNotes = w.Notes
+	}
+	return &WordDetail{
+		ID:           w.ID,
+		Word:         w.Word,
+		Language:     w.Language,
+		Speech:       w.Speech,
+		Gloss:        w.Gloss,
+		NGloss:       w.NGloss,
+		Orthography:  w.Orthography,
+		Stem:         w.Stem,
+		Tengwar:      w.Tengwar,
+		Category:     w.Category,
+		Created:      w.Created,
+		From:         w.From,
+		Mark:         w.Mark,
+		NeoVersion:   w.NeoVersion,
+		Order:        w.Order,
+		PhoneCol:     w.PhoneCol,
+		PhoneRow:     w.PhoneRow,
+		Rule:         w.Rule,
+		Vetted:       w.Vetted,
+		Notes:        rawNotes,
+		NotesCleaned: w.NotesCleaned,
+		Refs:         w.Refs,
+		Derivs:       w.Derivs,
+		Precursors:   w.Precursors,
+	}
+}
+
+func formatSummaryLine(s *LexiconEntrySummary) string {
+	gloss := s.Gloss
+	if gloss == "" {
+		gloss = s.NGloss
+	}
+	if gloss != "" {
+		return fmt.Sprintf("- [%s] %s (%s, %s): %s", s.ID, s.Word, s.Language, s.Speech, gloss)
+	}
+	return fmt.Sprintf("- [%s] %s (%s, %s)", s.ID, s.Word, s.Language, s.Speech)
+}
+
 type EnquireLexiconResult struct {
-	Total   int               `json:"total"`
-	Count   int               `json:"count"`
-	Matches []*index.FlatWord `json:"matches"`
+	Total   int                    `json:"total"`
+	Count   int                    `json:"count"`
+	Matches []*LexiconEntrySummary `json:"matches"`
 }
 
 type GetWordDetailsResult struct {
-	Word *index.FlatWord `json:"word"`
+	Found bool        `json:"found"`
+	Word  *WordDetail `json:"word,omitempty"`
 }
 
 type GetDerivationsResult struct {
-	ID        string            `json:"id"`
-	Direction string            `json:"direction"`
-	Count     int               `json:"count"`
-	Results   []*index.FlatWord `json:"results"`
+	ID        string                 `json:"id"`
+	Direction string                 `json:"direction"`
+	Count     int                    `json:"count"`
+	Results   []*LexiconEntrySummary `json:"results"`
 }
 
 type GetRootAnchorsResult struct {
-	ID      string            `json:"id"`
-	Count   int               `json:"count"`
-	Anchors []*index.FlatWord `json:"anchors"`
+	ID      string                 `json:"id"`
+	Count   int                    `json:"count"`
+	Anchors []*LexiconEntrySummary `json:"anchors"`
 }
 
 type GetEtymologyGraphResult struct {
-	Graph *index.EtymologyGraph `json:"graph"`
+	Graph *index.EtymologyGraph `json:"graph,omitempty"`
 	DOT   string                `json:"dot,omitempty"`
 }
 
@@ -260,16 +388,19 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 
 func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args EnquireLexiconArgs) (*mcp.CallToolResult, *EnquireLexiconResult, error) {
 	query := strings.TrimSpace(args.Query)
+	resolvedLang := lexiconIndex.ResolveLanguage(args.Language)
+	resolvedSpeech := lexiconIndex.ResolveSpeech(args.Speech)
+	resolvedCat := index.NormalizeCategory(args.Category)
 
 	var filters []string
-	if args.Language != "" {
-		filters = append(filters, fmt.Sprintf("language=%q", args.Language))
+	if resolvedLang != "" {
+		filters = append(filters, fmt.Sprintf("language=%q", resolvedLang))
 	}
-	if args.Speech != "" {
-		filters = append(filters, fmt.Sprintf("speech=%q", args.Speech))
+	if resolvedSpeech != "" {
+		filters = append(filters, fmt.Sprintf("speech=%q", resolvedSpeech))
 	}
-	if args.Category != "" {
-		filters = append(filters, fmt.Sprintf("category=%q", args.Category))
+	if resolvedCat != "" {
+		filters = append(filters, fmt.Sprintf("category=%q", resolvedCat))
 	}
 	filterStr := "none"
 	if len(filters) > 0 {
@@ -286,57 +417,61 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 		}, nil, nil
 	}
 
-	var combined []*index.FlatWord
-	seen := make(map[string]bool)
-
-	// 1. Inverted index keyword search
-	kResults := lexiconIndex.SearchKeyword(query, args.Language, args.Speech, args.Category)
-	for _, w := range kResults {
-		if !seen[w.ID] {
-			seen[w.ID] = true
-			combined = append(combined, w)
-		}
+	if resolvedLang != "" && !lexiconIndex.HasLanguage(resolvedLang) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q. Common Eldamo codes: q (Quenya), nq (Neo-Quenya), s (Sindarin), ns (Neo-Sindarin), p (Primitive Elvish), n (Noldorin), t (Telerin), ad (Adunaic).", args.Language)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	if resolvedSpeech != "" && !lexiconIndex.HasSpeech(resolvedSpeech) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown speech filter %q. Common Eldamo codes: n (noun), vb (verb), adj (adjective), adv (adverb), root, phrase, masc-name, fem-name, place-name, proper-name, suf, pref.", args.Speech)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	if resolvedCat != "" && !lexiconIndex.HasCategory(resolvedCat) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown category filter %q. Category uses Eldamo semantic taxonomy codes (e.g., PW_SR for Stars, AN_BI for Birds, GR_PN for Pronouns); use language='nq'/'ns' for Neo-Elvish or speech='root' for roots.", args.Category)},
+			},
+			IsError: true,
+		}, nil, nil
 	}
 
-	// 2. Prefix spelling search
-	pResults := lexiconIndex.SearchPrefix(query, args.Language, args.Speech, args.Category)
-	for _, w := range pResults {
-		if !seen[w.ID] {
-			seen[w.ID] = true
-			combined = append(combined, w)
-		}
-	}
-
+	combined := lexiconIndex.Search(query, resolvedLang, resolvedSpeech, resolvedCat)
 	if len(combined) == 0 {
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("No matches found for query %q with the specified filters.", query)},
 			},
-		}, nil, nil
+		}, &EnquireLexiconResult{Total: 0, Count: 0, Matches: []*LexiconEntrySummary{}}, nil
 	}
 
 	// Cap total results at 50
-	limit := 50
-	if len(combined) < limit {
-		limit = len(combined)
-	}
-	results := combined[:limit]
+	limit := min(len(combined), 50)
+	summaries := summarizeWords(combined[:limit])
 
-	resBytes, err := json.MarshalIndent(results, "", "  ")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal search results: %w", err)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Found %d matches (showing top %d):\n", len(combined), limit)
+	for _, s := range summaries {
+		sb.WriteString(formatSummaryLine(s))
+		sb.WriteByte('\n')
 	}
+	sb.WriteString("\nCall get_word_details(id) or read eldamo://word/{id} for full etymology notes and citations.")
 
 	log.Printf("[Tool Result] enquire_lexicon: found %d matches (returned top %d) for query=%q", len(combined), limit, query)
-	msg := fmt.Sprintf("Found %d matches (showing top %d):\n\n```json\n%s\n```", len(combined), limit, string(resBytes))
 	out := &EnquireLexiconResult{
 		Total:   len(combined),
 		Count:   limit,
-		Matches: results,
+		Matches: summaries,
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
+			&mcp.TextContent{Text: sb.String()},
 		},
 	}, out, nil
 }
@@ -360,20 +495,41 @@ func getWordDetailsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("Word with ID %q not found.", id)},
 			},
-		}, nil, nil
+		}, &GetWordDetailsResult{Found: false}, nil
 	}
 
-	resBytes, err := json.MarshalIndent(word, "", "  ")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal word details: %w", err)
+	detail := wordDetailFromFlat(word)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s (%s, %s) [id=%s]\n", detail.Word, detail.Language, detail.Speech, detail.ID)
+	if detail.Gloss != "" {
+		fmt.Fprintf(&sb, "Gloss: %s\n", detail.Gloss)
+	}
+	if detail.NGloss != "" && detail.NGloss != detail.Gloss {
+		fmt.Fprintf(&sb, "Neo-Gloss: %s\n", detail.NGloss)
+	}
+	if detail.Stem != "" {
+		fmt.Fprintf(&sb, "Stem: %s\n", detail.Stem)
+	}
+	if detail.Tengwar != "" {
+		fmt.Fprintf(&sb, "Tengwar: %s\n", detail.Tengwar)
+	}
+	if detail.Category != "" {
+		fmt.Fprintf(&sb, "Category: %s\n", detail.Category)
+	}
+	if len(detail.Derivs) > 0 {
+		fmt.Fprintf(&sb, "Derivs: %s\n", strings.Join(detail.Derivs, ", "))
+	}
+	if detail.NotesCleaned != "" {
+		fmt.Fprintf(&sb, "\nNotes:\n%s", detail.NotesCleaned)
+	} else if detail.Notes != "" {
+		fmt.Fprintf(&sb, "\nNotes:\n%s", detail.Notes)
 	}
 
 	log.Printf("[Tool Result] get_word_details: found details for word ID %q", id)
-	msg := fmt.Sprintf("Details for word ID %q:\n\n```json\n%s\n```", id, string(resBytes))
-	out := &GetWordDetailsResult{Word: word}
+	out := &GetWordDetailsResult{Found: true, Word: detail}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
+			&mcp.TextContent{Text: sb.String()},
 		},
 	}, out, nil
 }
@@ -391,8 +547,17 @@ func getDerivationsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 	}
 
 	dir := strings.ToLower(strings.TrimSpace(args.Direction))
-	if dir != "ancestors" {
+	switch dir {
+	case "":
 		dir = "descendants"
+	case "ancestors", "descendants":
+	default:
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: invalid direction %q (expected 'ancestors' or 'descendants')", args.Direction)},
+			},
+			IsError: true,
+		}, nil, nil
 	}
 
 	derivs := lexiconIndex.GetDerivations(id, dir)
@@ -402,25 +567,27 @@ func getDerivationsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("No %s found for word ID %q.", dir, id)},
 			},
-		}, nil, nil
+		}, &GetDerivationsResult{ID: id, Direction: dir, Count: 0, Results: []*LexiconEntrySummary{}}, nil
 	}
 
-	resBytes, err := json.MarshalIndent(derivs, "", "  ")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal derivations: %w", err)
+	summaries := summarizeWords(derivs)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Found %d %s for word ID %q:\n", len(summaries), dir, id)
+	for _, s := range summaries {
+		sb.WriteString(formatSummaryLine(s))
+		sb.WriteByte('\n')
 	}
 
-	log.Printf("[Tool Result] get_derivations: found %d %s for word ID %q", len(derivs), dir, id)
-	msg := fmt.Sprintf("Found %d %s for word ID %q:\n\n```json\n%s\n```", len(derivs), dir, id, string(resBytes))
+	log.Printf("[Tool Result] get_derivations: found %d %s for word ID %q", len(summaries), dir, id)
 	out := &GetDerivationsResult{
 		ID:        id,
 		Direction: dir,
-		Count:     len(derivs),
-		Results:   derivs,
+		Count:     len(summaries),
+		Results:   summaries,
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
+			&mcp.TextContent{Text: sb.String()},
 		},
 	}, out, nil
 }
@@ -444,24 +611,26 @@ func getRootAnchorsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("No proper-noun or place name anchors found derived from ID %q.", id)},
 			},
-		}, nil, nil
+		}, &GetRootAnchorsResult{ID: id, Count: 0, Anchors: []*LexiconEntrySummary{}}, nil
 	}
 
-	resBytes, err := json.MarshalIndent(anchors, "", "  ")
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal root anchors: %w", err)
+	summaries := summarizeWords(anchors)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Found %d character/place name anchors derived from ID %q:\n", len(summaries), id)
+	for _, s := range summaries {
+		sb.WriteString(formatSummaryLine(s))
+		sb.WriteByte('\n')
 	}
 
-	log.Printf("[Tool Result] get_root_anchors: found %d anchors for word ID %q", len(anchors), id)
-	msg := fmt.Sprintf("Found %d character/place name anchors derived from ID %q:\n\n```json\n%s\n```", len(anchors), id, string(resBytes))
+	log.Printf("[Tool Result] get_root_anchors: found %d anchors for word ID %q", len(summaries), id)
 	out := &GetRootAnchorsResult{
 		ID:      id,
-		Count:   len(anchors),
-		Anchors: anchors,
+		Count:   len(summaries),
+		Anchors: summaries,
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
+			&mcp.TextContent{Text: sb.String()},
 		},
 	}, out, nil
 }
@@ -474,6 +643,21 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: "Error: ids must contain at least one Eldamo page ID"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	direction := strings.ToLower(strings.TrimSpace(args.Direction))
+	switch direction {
+	case "", "ancestors", "descendants", "both":
+		if direction == "" {
+			direction = "both"
+		}
+	default:
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: invalid direction %q (expected 'ancestors', 'descendants', or 'both')", args.Direction)},
 			},
 			IsError: true,
 		}, nil, nil
@@ -494,14 +678,18 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		}, nil, nil
 	}
 
-	graph := lexiconIndex.BuildEtymologyGraph(args.IDs, args.Direction, args.MaxDepth, index.DefaultEtymologyMaxNodes)
+	graph := lexiconIndex.BuildEtymologyGraph(args.IDs, direction, args.MaxDepth, index.DefaultEtymologyMaxNodes)
 	if len(graph.Nodes) == 0 {
 		log.Printf("[Tool Result] get_etymology_graph: no valid entries found for ids=%v", args.IDs)
+		out := &GetEtymologyGraphResult{}
+		if format != "dot" {
+			out.Graph = graph
+		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("No Eldamo entries found for seed IDs %v.", args.IDs)},
 			},
-		}, &GetEtymologyGraphResult{Graph: graph}, nil
+		}, out, nil
 	}
 
 	var dot string
@@ -517,12 +705,15 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	}
 	msg.WriteString(").")
 
-	if format == "json" || format == "both" {
-		resBytes, err := json.MarshalIndent(graph, "", "  ")
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to marshal etymology graph: %w", err)
+	if format == "json" {
+		msg.WriteString("\n\nNodes:\n")
+		for _, n := range graph.Nodes {
+			if n.Gloss != "" {
+				fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
+			} else {
+				fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+			}
 		}
-		fmt.Fprintf(&msg, "\n\n```json\n%s\n```", string(resBytes))
 	}
 	if format == "dot" || format == "both" {
 		fmt.Fprintf(&msg, "\n\n```dot\n%s```", dot)
@@ -531,9 +722,9 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	log.Printf("[Tool Result] get_etymology_graph: nodes=%d, edges=%d, format=%s",
 		len(graph.Nodes), len(graph.Edges), format)
 
-	out := &GetEtymologyGraphResult{
-		Graph: graph,
-		DOT:   dot,
+	out := &GetEtymologyGraphResult{DOT: dot}
+	if format == "json" || format == "both" {
+		out.Graph = graph
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
@@ -674,6 +865,73 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 
 // createMCPServer instantiates and configures the MCP server with all tools,
 // prompts, resources, resource templates, completions, and SEP-2549 cache hints.
+var (
+	commonLanguageAliases = []string{
+		"quenya", "neo-quenya", "sindarin", "neo-sindarin",
+		"primitive", "noldorin", "telerin", "adunaic", "khuzdul", "gnomish",
+	}
+	commonSpeechAliases = []string{
+		"noun", "verb", "adjective", "adverb", "pronoun",
+		"preposition", "conjunction", "interjection", "prefix", "suffix",
+	}
+)
+
+func mergeUniqueStrings(slices ...[]string) []any {
+	seen := make(map[string]bool)
+	var out []any
+	for _, sl := range slices {
+		for _, v := range sl {
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func buildEnquireLexiconInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[EnquireLexiconArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if lexiconIndex != nil {
+		if prop := s.Properties["language"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
+		}
+		if prop := s.Properties["speech"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Speeches(), commonSpeechAliases)
+		}
+	}
+	return s
+}
+
+func buildGetDerivationsInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[GetDerivationsArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if prop := s.Properties["direction"]; prop != nil {
+		prop.Enum = []any{"ancestors", "descendants"}
+	}
+	return s
+}
+
+func buildGetEtymologyGraphInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[GetEtymologyGraphArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if prop := s.Properties["direction"]; prop != nil {
+		prop.Enum = []any{"ancestors", "descendants", "both"}
+	}
+	if prop := s.Properties["format"]; prop != nil {
+		prop.Enum = []any{"json", "dot", "both"}
+	}
+	return s
+}
+
 func createMCPServer() *mcp.Server {
 	eldamoIcons := []mcp.Icon{
 		{
@@ -729,12 +987,14 @@ func createMCPServer() *mcp.Server {
 		}
 	}
 
-	// Register tools using type-safe AddTool helper with explicit ToolAnnotations.
-	// In-memory lexicon tools are closed-world and idempotent; TTS calls an external service.
+	// Register tools using type-safe AddTool helper with dataset-derived schemas
+	// and explicit ToolAnnotations. In-memory lexicon tools are closed-world and
+	// idempotent; TTS calls an external service.
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "enquire_lexicon",
 		Title:       "Search Lexicon",
-		Description: "Search the Eldamo Tolkien lexicon. Combines prefix spelling search and full-text keyword search across words, glosses, and notes. Results are capped at 50.",
+		Description: "Search the Eldamo Tolkien lexicon with Unicode diacritic folding and relevance ranking. Combines prefix spelling and keyword search across words, glosses, and notes, returning compact summaries (capped at 50); use get_word_details(id) for full notes.",
+		InputSchema: buildEnquireLexiconInputSchema(),
 		Icons:       eldamoIcons,
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Search Lexicon",
@@ -748,7 +1008,7 @@ func createMCPServer() *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_word_details",
 		Title:       "Word Details",
-		Description: "Fetch complete details for a specific Eldamo entry by its unique page ID.",
+		Description: "Fetch complete details and cleaned etymology notes for a specific Eldamo entry by its unique page ID.",
 		Icons:       eldamoIcons,
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Word Details",
@@ -762,7 +1022,8 @@ func createMCPServer() *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_derivations",
 		Title:       "Derivation Tree",
-		Description: "Retrieve derivation history (ancestors or descendants) of a word by its unique page ID.",
+		Description: "Retrieve derivation history ('ancestors' or 'descendants') of a word by its unique page ID.",
+		InputSchema: buildGetDerivationsInputSchema(),
 		Icons:       eldamoIcons,
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Derivation Tree",
@@ -791,6 +1052,7 @@ func createMCPServer() *mcp.Server {
 		Name:        "get_etymology_graph",
 		Title:       "Etymology Lineage Graph",
 		Description: "Build a multi-hop diachronic etymology DAG from one or more Eldamo page IDs, returning structured JSON and/or a semantic Graphviz DOT skeleton grouped by era and language (compatible with the bundled Mithlond theme).",
+		InputSchema: buildGetEtymologyGraphInputSchema(),
 		Icons:       eldamoIcons,
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Etymology Lineage Graph",

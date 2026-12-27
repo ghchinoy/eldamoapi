@@ -1336,3 +1336,174 @@ func TestRenderElvishAudioHandler(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPToolSchemas_ValidationAndEmptyStructuredOutputs(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	t.Run("dataset-derived input schemas expose valid enums", func(t *testing.T) {
+		enq := buildEnquireLexiconInputSchema()
+		if enq == nil {
+			t.Fatal("buildEnquireLexiconInputSchema() returned nil")
+		}
+		langEnum := enq.Properties["language"].Enum
+		speechEnum := enq.Properties["speech"].Enum
+		if len(langEnum) < 40 {
+			t.Errorf("enquire_lexicon language enum len = %d, want >= 40 dataset codes", len(langEnum))
+		}
+		if len(speechEnum) < 50 {
+			t.Errorf("enquire_lexicon speech enum len = %d, want >= 50 dataset codes", len(speechEnum))
+		}
+
+		deriv := buildGetDerivationsInputSchema()
+		if got := len(deriv.Properties["direction"].Enum); got != 2 {
+			t.Errorf("get_derivations direction enum len = %d, want 2", got)
+		}
+		graph := buildGetEtymologyGraphInputSchema()
+		if got := len(graph.Properties["direction"].Enum); got != 3 {
+			t.Errorf("get_etymology_graph direction enum len = %d, want 3", got)
+		}
+		if got := len(graph.Properties["format"].Enum); got != 3 {
+			t.Errorf("get_etymology_graph format enum len = %d, want 3", got)
+		}
+	})
+
+	t.Run("enquire_lexicon normalizes aliases and rejects invalid filters", func(t *testing.T) {
+		_, out, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:    "namarie",
+			Language: "quenya",
+		})
+		if err != nil || out == nil || out.Count == 0 {
+			t.Fatalf("enquireLexiconHandler(namarie, quenya) = (%+v, %v), want >= 1 diacritic-folded match", out, err)
+		}
+
+		// Invalid category like legacy "primary" returns actionable IsError.
+		res, _, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:    "star",
+			Category: "primary",
+		})
+		if err != nil || res == nil || !res.IsError {
+			t.Errorf("enquireLexiconHandler(category=primary) = (%+v, %v), want IsError=true", res, err)
+		}
+	})
+
+	t.Run("get_derivations rejects invalid direction", func(t *testing.T) {
+		res, _, err := getDerivationsHandler(t.Context(), nil, GetDerivationsArgs{
+			ID:        "662130851",
+			Direction: "sideways",
+		})
+		if err != nil || res == nil || !res.IsError {
+			t.Errorf("getDerivationsHandler(sideways) = (%+v, %v), want IsError=true", res, err)
+		}
+	})
+
+	t.Run("all four read tools return structured output on empty results", func(t *testing.T) {
+		_, enqOut, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{Query: "zzzz-no-match-999"})
+		if err != nil || enqOut == nil || enqOut.Count != 0 || enqOut.Matches == nil {
+			t.Errorf("empty enquire_lexicon structured output = (%+v, %v), want non-nil empty Matches", enqOut, err)
+		}
+		_, detOut, err := getWordDetailsHandler(t.Context(), nil, GetWordDetailsArgs{ID: "nonexistent-id-999"})
+		if err != nil || detOut == nil || detOut.Found {
+			t.Errorf("missing get_word_details structured output = (%+v, %v), want Found=false", detOut, err)
+		}
+		_, derOut, err := getDerivationsHandler(t.Context(), nil, GetDerivationsArgs{ID: "nonexistent-id-999", Direction: "ancestors"})
+		if err != nil || derOut == nil || derOut.Count != 0 || derOut.Results == nil {
+			t.Errorf("empty get_derivations structured output = (%+v, %v), want non-nil empty Results", derOut, err)
+		}
+		_, ancOut, err := getRootAnchorsHandler(t.Context(), nil, GetRootAnchorsArgs{ID: "nonexistent-id-999"})
+		if err != nil || ancOut == nil || ancOut.Count != 0 || ancOut.Anchors == nil {
+			t.Errorf("empty get_root_anchors structured output = (%+v, %v), want non-nil empty Anchors", ancOut, err)
+		}
+	})
+}
+
+func TestMCPPayloadSizes_SlimResponses(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	t.Run("enquire_lexicon star ranks primary elen near top and stays under 35 KB total", func(t *testing.T) {
+		res, out, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{Query: "star"})
+		if err != nil || out == nil || out.Count == 0 {
+			t.Fatalf("enquireLexiconHandler(star) failed: out=%+v err=%v", out, err)
+		}
+		foundElen := false
+		for i := range min(10, len(out.Matches)) {
+			if strings.EqualFold(out.Matches[i].Word, "elen") && out.Matches[i].Language == "q" {
+				foundElen = true
+				break
+			}
+		}
+		if !foundElen {
+			t.Errorf("expected Quenya 'elen' in top 10 ranked results for 'star', got top 5: %+v", out.Matches[:min(5, len(out.Matches))])
+		}
+
+		textBytes := len(res.Content[0].(*mcp.TextContent).Text)
+		structBytes, _ := json.Marshal(out)
+		totalBytes := textBytes + len(structBytes)
+		t.Logf("enquire_lexicon(star) payload: text=%d B, structured=%d B, total=%d B (was ~767 KB)", textBytes, len(structBytes), totalBytes)
+		if totalBytes > 35_000 {
+			t.Errorf("enquire_lexicon(star) total payload = %d B, want <= 35000 B", totalBytes)
+		}
+	})
+
+	t.Run("get_word_details omits redundant HTML notes and JSON text dump", func(t *testing.T) {
+		var heavyID string
+		for id, w := range lexiconIndex.Words {
+			if w.Notes != "" && w.NotesCleaned != "" && len(w.NotesCleaned) > 500 {
+				heavyID = id
+				break
+			}
+		}
+		if heavyID == "" {
+			t.Skip("no entry with both notes and notes_cleaned > 500 bytes")
+		}
+		res, out, err := getWordDetailsHandler(t.Context(), nil, GetWordDetailsArgs{ID: heavyID})
+		if err != nil || out == nil || !out.Found || out.Word == nil {
+			t.Fatalf("getWordDetailsHandler(%s) failed: %v", heavyID, err)
+		}
+		if out.Word.Notes != "" {
+			t.Errorf("WordDetail.Notes should be omitted when NotesCleaned is populated (got %d bytes)", len(out.Word.Notes))
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		if strings.Contains(text, "```json") {
+			t.Errorf("get_word_details TextContent should not duplicate JSON block")
+		}
+	})
+
+	t.Run("get_etymology_graph format=dot omits full graph struct", func(t *testing.T) {
+		res, out, err := getEtymologyGraphHandler(t.Context(), nil, GetEtymologyGraphArgs{
+			IDs:       []string{"662130851", "1583596137"},
+			Direction: "ancestors",
+			MaxDepth:  3,
+			Format:    "dot",
+		})
+		if err != nil || out == nil {
+			t.Fatalf("getEtymologyGraphHandler(dot) failed: %v", err)
+		}
+		if out.Graph != nil {
+			t.Errorf("get_etymology_graph(format=dot) populated Graph (%d nodes), want nil", len(out.Graph.Nodes))
+		}
+		if !strings.Contains(out.DOT, "digraph etymology_lineage") {
+			t.Errorf("get_etymology_graph(format=dot) missing DOT content")
+		}
+		if strings.Contains(res.Content[0].(*mcp.TextContent).Text, "```json") {
+			t.Errorf("get_etymology_graph(format=dot) TextContent should not include JSON")
+		}
+	})
+}

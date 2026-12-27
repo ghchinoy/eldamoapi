@@ -158,3 +158,94 @@ func TestDerivations_WordFormResolutionAndDisambiguation(t *testing.T) {
 		t.Errorf("Expected Quenya en (10) to resolve to p en (9) without self-loop, got %+v", enAnc)
 	}
 }
+
+func TestFoldDiacriticsAndAliases(t *testing.T) {
+	foldCases := []struct{ in, want string }{
+		{"Namárië", "namarie"},
+		{"Lúthien", "luthien"},
+		{"Sílmaril", "silmaril"},
+		{"*sailindië", "*sailindie"},
+		{"þindē", "thinde"},
+		{"ðor", "dhor"},
+		{"Adûnaic", "adunaic"},
+		{"plain", "plain"},
+	}
+	for _, tc := range foldCases {
+		if got := FoldDiacritics(tc.in); got != tc.want {
+			t.Errorf("FoldDiacritics(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	langCases := []struct{ in, want string }{
+		{"quenya", "q"},
+		{"Quenya", "q"},
+		{"neo-quenya", "nq"},
+		{"sindarin", "s"},
+		{"Adûnaic", "ad"},
+		{"primitive", "p"},
+		{"pc", "p"},
+		{"q", "q"},
+	}
+	for _, tc := range langCases {
+		if got := NormalizeLanguage(tc.in); got != tc.want {
+			t.Errorf("NormalizeLanguage(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	speechCases := []struct{ in, want string }{
+		{"noun", "n"},
+		{"verb", "vb"},
+		{"adjective", "adj"},
+		{"adverb", "adv"},
+		{"suffix", "suf"},
+		{"n", "n"},
+	}
+	for _, tc := range speechCases {
+		if got := NormalizeSpeech(tc.in); got != tc.want {
+			t.Errorf("NormalizeSpeech(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDiacriticFoldingAndRanking(t *testing.T) {
+	fixture := []byte(`{"id":"1","word":"unrelated","language":"eq","speech":"n","gloss":"stone","notes_cleaned":"mentions star in passing"}
+{"id":"2","word":"Namárië","language":"q","speech":"interj","gloss":"farewell"}
+{"id":"3","word":"Lúthien","language":"s","speech":"fem-name","gloss":"enchantress"}
+{"id":"4","word":"elen","language":"q","speech":"n","gloss":"star"}
+{"id":"5","word":"elen","language":"eq","speech":"n","gloss":"star (early)"}
+{"id":"6","word":"star-bearer","language":"s","speech":"n","gloss":"one who bears a star"}
+`)
+	idx, err := NewIndex(fixture)
+	if err != nil {
+		t.Fatalf("NewIndex failed: %v", err)
+	}
+
+	// ASCII query matches accented Elvish words in both Search and SearchPrefix.
+	for _, q := range []string{"namarie", "Namárië", "NAMARIE"} {
+		res := idx.Search(q, "", "", "")
+		if len(res) != 1 || res[0].ID != "2" {
+			t.Errorf("Search(%q) = %+v, want Namárië (id=2)", q, res)
+		}
+	}
+	if res := idx.SearchPrefix("luth", "", "", ""); len(res) != 1 || res[0].ID != "3" {
+		t.Errorf("SearchPrefix(luth) = %+v, want Lúthien (id=3)", res)
+	}
+
+	// Ranking: exact gloss match in late Quenya (id=4) must outrank early Qenya (id=5) and notes-only hit (id=1).
+	starRes := idx.Search("star", "", "", "")
+	if len(starRes) < 3 {
+		t.Fatalf("Search(star) len = %d, want >= 3", len(starRes))
+	}
+	if starRes[0].ID != "4" {
+		t.Errorf("Search(star)[0] = %s (%s, %s), want id=4 (q elen)", starRes[0].ID, starRes[0].Word, starRes[0].Language)
+	}
+	if starRes[len(starRes)-1].ID != "1" {
+		t.Errorf("Search(star)[last] = %s, want notes-only hit id=1 ranked last", starRes[len(starRes)-1].ID)
+	}
+
+	// Alias resolution on real Eldamo speech/language codes: "quenya"+"noun" matches q/n!
+	aliasRes := idx.Search("star", "quenya", "noun", "")
+	if len(aliasRes) != 1 || aliasRes[0].ID != "4" {
+		t.Errorf("Search(star, quenya, noun) = %+v, want id=4", aliasRes)
+	}
+}

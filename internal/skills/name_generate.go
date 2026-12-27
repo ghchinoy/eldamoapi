@@ -132,7 +132,7 @@ func BestRoot(results []*index.FlatWord) *index.FlatWord {
 				continue
 			}
 			sp := strings.ToLower(w.Speech)
-			if strings.Contains(sp, "noun") || strings.Contains(sp, "adj") {
+			if sp == "n" || strings.Contains(sp, "noun") || strings.Contains(sp, "adj") {
 				return w
 			}
 		}

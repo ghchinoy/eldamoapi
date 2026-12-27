@@ -129,6 +129,64 @@ func TestShapeListedTasks_HistoryLength(t *testing.T) {
 	}
 }
 
+func TestCheckTaskOwner(t *testing.T) {
+	if err := checkTaskOwner("alice", "alice"); err != nil {
+		t.Errorf("checkTaskOwner(alice, alice) = %v, want nil", err)
+	}
+	if err := checkTaskOwner("alice", "bob"); !errors.Is(err, a2a.ErrTaskNotFound) {
+		t.Errorf("checkTaskOwner(alice, bob) = %v, want ErrTaskNotFound", err)
+	}
+	if err := checkTaskOwner("alice", ""); !errors.Is(err, a2a.ErrUnauthenticated) {
+		t.Errorf("checkTaskOwner(alice, '') = %v, want ErrUnauthenticated", err)
+	}
+}
+
+func TestTaskstoreInMemoryCrossTenantIsolation(t *testing.T) {
+	type userCtxKey struct{}
+	ctxWithUser := func(uid string) context.Context {
+		return context.WithValue(context.Background(), userCtxKey{}, uid)
+	}
+	auth := func(ctx context.Context) (string, error) {
+		u, _ := ctx.Value(userCtxKey{}).(string)
+		return u, nil
+	}
+
+	store := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{Authenticator: auth})
+
+	aliceCtx := ctxWithUser("alice")
+	bobCtx := ctxWithUser("bob")
+
+	task := makeTask("tenant-task-1")
+	v1, err := store.Create(aliceCtx, task)
+	if err != nil {
+		t.Fatalf("alice Create: %v", err)
+	}
+
+	// Owner can Get and Update.
+	if _, err := store.Get(aliceCtx, task.ID); err != nil {
+		t.Fatalf("alice Get: %v", err)
+	}
+	task.Status.State = a2a.TaskStateWorking
+	if _, err := store.Update(aliceCtx, &taskstore.UpdateRequest{Task: task, PrevVersion: v1}); err != nil {
+		t.Fatalf("alice Update: %v", err)
+	}
+
+	// Another tenant (bob) cannot Get, Update, or List alice's task.
+	if _, err := store.Get(bobCtx, task.ID); !errors.Is(err, a2a.ErrTaskNotFound) {
+		t.Errorf("bob Get(alice task) = %v, want ErrTaskNotFound", err)
+	}
+	if _, err := store.Update(bobCtx, &taskstore.UpdateRequest{Task: task}); !errors.Is(err, a2a.ErrTaskNotFound) {
+		t.Errorf("bob Update(alice task) = %v, want ErrTaskNotFound", err)
+	}
+	listed, err := store.List(bobCtx, &a2a.ListTasksRequest{})
+	if err != nil {
+		t.Fatalf("bob List: %v", err)
+	}
+	if len(listed.Tasks) != 0 {
+		t.Errorf("bob List returned %d tasks, want 0", len(listed.Tasks))
+	}
+}
+
 // ── TestTaskstoreFirestoreRoundtrip ──────────────────────────────────────────
 
 // TestTaskstoreFirestoreRoundtrip verifies Create → Get across two separate

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -442,10 +443,41 @@ func getRegisteredClient(ctx context.Context, clientID string) (*ClientIDMetadat
 }
 
 type AuthCallbackPayload struct {
-	IDToken       string `json:"id_token"`
-	ClientID      string `json:"client_id"`
-	RedirectURI   string `json:"redirect_uri"`
-	CodeChallenge string `json:"code_challenge,omitempty"`
+	IDToken             string `json:"id_token"`
+	ClientID            string `json:"client_id"`
+	RedirectURI         string `json:"redirect_uri"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method,omitempty"`
+}
+
+// isValidPKCEChallenge verifies that challenge is a well-formed RFC 7636 S256
+// base64url (unpadded) code challenge (43-128 URL-safe characters).
+func isValidPKCEChallenge(challenge string) bool {
+	if len(challenge) < 43 || len(challenge) > 128 {
+		return false
+	}
+	for i := 0; i < len(challenge); i++ {
+		c := challenge[i]
+		isValid := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_'
+		if !isValid {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyPKCEVerifier validates an RFC 7636 S256 code_verifier against the
+// stored code_challenge using constant-time comparison.
+func verifyPKCEVerifier(verifier, storedChallenge string) bool {
+	if verifier == "" || storedChallenge == "" {
+		return false
+	}
+	hash := sha256.Sum256([]byte(verifier))
+	computed := base64.RawURLEncoding.EncodeToString(hash[:])
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(storedChallenge)) == 1
 }
 
 // isVerifiedPreRegEmail returns the normalized non-empty email from Firebase
@@ -476,15 +508,27 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if firebaseAuth == nil || firestoreClient == nil {
-		http.Error(w, "OAuth authentication is unavailable in local auth-bypass mode", http.StatusServiceUnavailable)
-		return
-	}
-
 	var payload AuthCallbackPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		log.Printf("[OAuth] Failed to decode payload: %v", err)
 		http.Error(w, "Invalid request payload", http.StatusBadRequest)
+		return
+	}
+
+	// Enforce OAuth 2.1 S256 PKCE on all authorization requests.
+	if payload.CodeChallengeMethod != "" && payload.CodeChallengeMethod != "S256" {
+		log.Printf("[OAuth] Rejected callback for client %q: unsupported code_challenge_method=%q", payload.ClientID, payload.CodeChallengeMethod)
+		http.Error(w, "Only S256 PKCE code_challenge_method is supported", http.StatusBadRequest)
+		return
+	}
+	if !isValidPKCEChallenge(payload.CodeChallenge) {
+		log.Printf("[OAuth] Rejected callback for client %q: missing or invalid PKCE S256 code_challenge", payload.ClientID)
+		http.Error(w, "Missing or invalid PKCE S256 code_challenge", http.StatusBadRequest)
+		return
+	}
+
+	if firebaseAuth == nil || firestoreClient == nil {
+		http.Error(w, "OAuth authentication is unavailable in local auth-bypass mode", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -744,6 +788,95 @@ func validateUserRevocation(ctx context.Context, uid string, tokenVersion int) (
 	return true, ""
 }
 
+const refreshTokensCollection = "mcp_refresh_tokens"
+
+var (
+	errOAuthStoreUnavailable = errors.New("oauth backing store unavailable")
+	errAuthCodeNotFound      = errors.New("authorization code not found")
+	errRefreshTokenNotFound  = errors.New("refresh token not found or already used")
+
+	// Package-level hooks for OAuth persistence operations so unit tests can
+	// verify transactional single-use code redemption and refresh rotation
+	// without requiring a live Firestore client.
+	redeemAuthCode      = redeemAuthCodeFirestore
+	storeRefreshToken   = storeRefreshTokenFirestore
+	consumeRefreshToken = consumeRefreshTokenFirestore
+)
+
+// redeemAuthCodeFirestore atomically reads and deletes a single-use OAuth
+// authorization code inside a Firestore transaction, preventing concurrent
+// token requests from redeeming the same code more than once.
+func redeemAuthCodeFirestore(ctx context.Context, code string) (map[string]any, error) {
+	if firestoreClient == nil {
+		return nil, errOAuthStoreUnavailable
+	}
+	docRef := firestoreClient.Collection("mcp_auth_codes").Doc(code)
+	var data map[string]any
+	err := firestoreClient.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(docRef)
+		if err != nil {
+			return err
+		}
+		if !snap.Exists() {
+			return errAuthCodeNotFound
+		}
+		data = snap.Data()
+		return tx.Delete(docRef)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// storeRefreshTokenFirestore records a newly issued refresh token JTI in
+// Firestore (with TTL target expires_at) to enable single-use rotation.
+func storeRefreshTokenFirestore(ctx context.Context, jti, userUID, clientID string, expiresAt time.Time) error {
+	if firestoreClient == nil {
+		return nil
+	}
+	_, err := firestoreClient.Collection(refreshTokensCollection).Doc(jti).Set(ctx, map[string]any{
+		"user_uid":   userUID,
+		"client_id":  clientID,
+		"expires_at": expiresAt,
+		"created_at": time.Now(),
+	})
+	return err
+}
+
+// consumeRefreshTokenFirestore atomically verifies and deletes a refresh token
+// JTI inside a Firestore transaction so each refresh token can be exchanged
+// at most once (OAuth 2.1 sender-constrained / rotating refresh tokens).
+func consumeRefreshTokenFirestore(ctx context.Context, jti, userUID, clientID string) error {
+	if firestoreClient == nil {
+		return nil
+	}
+	if jti == "" {
+		return errRefreshTokenNotFound
+	}
+	docRef := firestoreClient.Collection(refreshTokensCollection).Doc(jti)
+	return firestoreClient.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(docRef)
+		if err != nil {
+			return err
+		}
+		if !snap.Exists() {
+			return errRefreshTokenNotFound
+		}
+		data := snap.Data()
+		storedUID, _ := data["user_uid"].(string)
+		storedClient, _ := data["client_id"].(string)
+		if storedUID != userUID || storedClient != clientID {
+			return errRefreshTokenNotFound
+		}
+		if exp, ok := data["expires_at"].(time.Time); ok && time.Now().After(exp) {
+			_ = tx.Delete(docRef)
+			return errRefreshTokenNotFound
+		}
+		return tx.Delete(docRef)
+	})
+}
+
 // generateJWT generates a signed stateless JWT for the given user, client, type, and expiration.
 func generateJWT(user *User, clientID, issuer string, duration time.Duration, tokenType string) (string, error) {
 	claims := jwt.MapClaims{
@@ -760,6 +893,28 @@ func generateJWT(user *User, clientID, issuer string, duration time.Duration, to
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(jwtSigningKey)
+}
+
+// generateRefreshJWT mints a signed refresh JWT carrying a unique jti claim
+// for single-use rotation tracking.
+func generateRefreshJWT(user *User, clientID, issuer string, duration time.Duration) (string, string, time.Time, error) {
+	jti := generateRandomString(32)
+	expiresAt := time.Now().Add(duration)
+	claims := jwt.MapClaims{
+		"jti":       jti,
+		"sub":       user.UID,
+		"client_id": clientID,
+		"scopes":    user.Scopes,
+		"roles":     user.Roles,
+		"tv":        user.TokenVersion,
+		"iss":       issuer,
+		"type":      "refresh",
+		"iat":       time.Now().Unix(),
+		"exp":       expiresAt.Unix(),
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := token.SignedString(jwtSigningKey)
+	return signed, jti, expiresAt, err
 }
 
 // TokenResponse represents the standard OAuth 2.0 token response payload.
@@ -821,10 +976,6 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 
 	switch grantType {
 	case "authorization_code":
-		if firestoreClient == nil {
-			oauthError(http.StatusServiceUnavailable, "temporarily_unavailable", "Authorization code exchange is unavailable in local auth-bypass mode")
-			return
-		}
 		// codeTail is a short, non-sensitive suffix used to correlate log lines for a
 		// single code across requests without printing the whole (one-time-use) code.
 		codeTail := code
@@ -837,20 +988,23 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 			oauthError(http.StatusBadRequest, "invalid_request", "Missing required parameters (code, client_id)")
 			return
 		}
-
-		// 1. Fetch authorization code from Firestore
-		docRef := firestoreClient.Collection("mcp_auth_codes").Doc(code)
-		docSnap, err := docRef.Get(r.Context())
-		if err != nil {
-			log.Printf("[OAuth][token] invalid_grant: authorization code not found (already used, wrong, or expired-and-TTL'd) code=...%s client_id=%q: %v", codeTail, clientID, err)
-			oauthError(http.StatusBadRequest, "invalid_grant", "Invalid or expired authorization code")
+		if codeVerifier == "" {
+			log.Printf("[OAuth][token] invalid_request: missing required PKCE code_verifier code=...%s client_id=%q", codeTail, clientID)
+			oauthError(http.StatusBadRequest, "invalid_request", "Missing required PKCE code_verifier")
 			return
 		}
 
-		// Immediate deletion of the authorization code to enforce single-use (RFC 6749 / 2.1 compliance)
-		_, _ = docRef.Delete(r.Context())
-
-		data := docSnap.Data()
+		// 1. Atomically fetch and delete the single-use authorization code via transaction.
+		data, err := redeemAuthCode(r.Context(), code)
+		if err != nil {
+			if errors.Is(err, errOAuthStoreUnavailable) {
+				oauthError(http.StatusServiceUnavailable, "temporarily_unavailable", "Authorization code exchange is unavailable in local auth-bypass mode")
+				return
+			}
+			log.Printf("[OAuth][token] invalid_grant: authorization code not found or already redeemed code=...%s client_id=%q: %v", codeTail, clientID, err)
+			oauthError(http.StatusBadRequest, "invalid_grant", "Invalid or expired authorization code")
+			return
+		}
 
 		// 2. Verify expiration
 		expiresAt, ok := data["expires_at"].(time.Time)
@@ -875,28 +1029,23 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// 4. Verify PKCE S256 Challenge
+		// 4. Require and verify PKCE S256 Challenge (no downgrade permitted).
 		storedChallenge, _ := data["code_challenge"].(string)
-		if storedChallenge != "" {
-			if codeVerifier == "" {
-				log.Printf("[OAuth][token] invalid_request: missing PKCE code_verifier code=...%s client_id=%q (code_challenge was set at authorize time)", codeTail, clientID)
-				oauthError(http.StatusBadRequest, "invalid_request", "Missing PKCE code_verifier")
-				return
-			}
-			// Compute SHA256 of verifier
-			hash := sha256.Sum256([]byte(codeVerifier))
-			computedChallenge := base64.RawURLEncoding.EncodeToString(hash[:])
-			if computedChallenge != storedChallenge {
-				log.Printf("[OAuth][token] invalid_grant: PKCE verifier mismatch code=...%s client_id=%q stored_challenge=%q computed_challenge=%q verifier_len=%d", codeTail, clientID, storedChallenge, computedChallenge, len(codeVerifier))
-				oauthError(http.StatusBadRequest, "invalid_grant", "Invalid PKCE code_verifier")
-				return
-			}
+		if !isValidPKCEChallenge(storedChallenge) {
+			log.Printf("[OAuth][token] invalid_grant: authorization code missing valid PKCE code_challenge code=...%s client_id=%q", codeTail, clientID)
+			oauthError(http.StatusBadRequest, "invalid_grant", "Authorization code missing valid PKCE challenge")
+			return
+		}
+		if !verifyPKCEVerifier(codeVerifier, storedChallenge) {
+			log.Printf("[OAuth][token] invalid_grant: PKCE verifier mismatch code=...%s client_id=%q verifier_len=%d", codeTail, clientID, len(codeVerifier))
+			oauthError(http.StatusBadRequest, "invalid_grant", "Invalid PKCE code_verifier")
+			return
 		}
 
 		userUID, _ := data["user_uid"].(string)
 
 		// Re-fetch user to get latest scopes/roles
-		user, err := getUser(r.Context(), userUID)
+		user, err := lookupUser(r.Context(), userUID)
 		if err != nil || !user.Active {
 			log.Printf("[OAuth][token] invalid_grant: user not authorized or inactive code=...%s user_uid=%q err=%v", codeTail, userUID, err)
 			oauthError(http.StatusForbidden, "invalid_grant", "User not authorized or inactive")
@@ -905,7 +1054,7 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 
 		log.Printf("[OAuth][token] authorization_code exchange succeeded code=...%s client_id=%q user_uid=%q", codeTail, clientID, userUID)
 
-		// 5. Generate Access Token & Refresh Token (JWTs)
+		// 5. Generate Access Token & rotating Refresh Token (JWTs)
 		accessToken, err := generateJWT(user, clientID, issuer, 1*time.Hour, "access")
 		if err != nil {
 			log.Printf("[OAuth] Access Token generation failed: %v", err)
@@ -913,10 +1062,15 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		refreshToken, err := generateJWT(user, clientID, issuer, 30*24*time.Hour, "refresh")
+		refreshToken, refreshJTI, refreshExp, err := generateRefreshJWT(user, clientID, issuer, 30*24*time.Hour)
 		if err != nil {
 			log.Printf("[OAuth] Refresh Token generation failed: %v", err)
 			oauthError(http.StatusInternalServerError, "server_error", "Failed to generate refresh token")
+			return
+		}
+		if err := storeRefreshToken(r.Context(), refreshJTI, user.UID, clientID, refreshExp); err != nil {
+			log.Printf("[OAuth] Failed to persist refresh token jti for user=%q: %v", user.UID, err)
+			oauthError(http.StatusInternalServerError, "server_error", "Failed to persist refresh token")
 			return
 		}
 
@@ -956,7 +1110,17 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		}
 
 		userUID, _ := claims["sub"].(string)
-		clientID, _ := claims["client_id"].(string)
+		tokenClientID, _ := claims["client_id"].(string)
+		if tokenClientID == "" {
+			oauthError(http.StatusBadRequest, "invalid_grant", "Refresh token missing client_id claim")
+			return
+		}
+		if clientID != "" && clientID != tokenClientID {
+			log.Printf("[OAuth][token] invalid_grant: refresh token client_id mismatch user_uid=%q token_client=%q request_client=%q", userUID, tokenClientID, clientID)
+			oauthError(http.StatusBadRequest, "invalid_grant", "Client ID mismatch")
+			return
+		}
+		effectiveClientID := tokenClientID
 
 		// Re-fetch user to get latest scopes/roles and current token_version
 		user, err := lookupUser(r.Context(), userUID)
@@ -974,16 +1138,29 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Generate fresh Access Token and Refresh Token (rotating the refresh token is standard/safe)
-		accessToken, err := generateJWT(user, clientID, issuer, 1*time.Hour, "access")
+		// Atomically consume the refresh token JTI so replayed tokens are rejected.
+		refreshJTI, _ := claims["jti"].(string)
+		if err := consumeRefreshToken(r.Context(), refreshJTI, userUID, effectiveClientID); err != nil {
+			log.Printf("[OAuth][token] invalid_grant: refresh token already used or invalid user_uid=%q client_id=%q: %v", userUID, effectiveClientID, err)
+			oauthError(http.StatusBadRequest, "invalid_grant", "Refresh token has already been used or revoked")
+			return
+		}
+
+		// Generate fresh Access Token and rotated Refresh Token
+		accessToken, err := generateJWT(user, effectiveClientID, issuer, 1*time.Hour, "access")
 		if err != nil {
 			oauthError(http.StatusInternalServerError, "server_error", "Failed to generate access token")
 			return
 		}
 
-		newRefreshToken, err := generateJWT(user, clientID, issuer, 30*24*time.Hour, "refresh")
+		newRefreshToken, newJTI, newRefreshExp, err := generateRefreshJWT(user, effectiveClientID, issuer, 30*24*time.Hour)
 		if err != nil {
 			oauthError(http.StatusInternalServerError, "server_error", "Failed to generate refresh token")
+			return
+		}
+		if err := storeRefreshToken(r.Context(), newJTI, user.UID, effectiveClientID, newRefreshExp); err != nil {
+			log.Printf("[OAuth] Failed to persist rotated refresh token jti for user=%q: %v", user.UID, err)
+			oauthError(http.StatusInternalServerError, "server_error", "Failed to persist refresh token")
 			return
 		}
 

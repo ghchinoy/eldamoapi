@@ -581,8 +581,10 @@ func newA2AHandler() http.Handler {
 		store = NewFirestoreTaskStore(firestoreClient, a2asrv.NewTaskStoreAuthenticator())
 		log.Println("[A2A] Using Firestore task store (a2a_tasks collection)")
 	} else {
-		store = taskstore.NewInMemory(nil)
-		log.Println("[A2A] Using in-memory task store (no Firestore client)")
+		store = taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{
+			Authenticator: a2asrv.NewTaskStoreAuthenticator(),
+		})
+		log.Println("[A2A] Using in-memory task store with per-user isolation (no Firestore client)")
 	}
 
 	requestHandler := a2asrv.NewHandler(
