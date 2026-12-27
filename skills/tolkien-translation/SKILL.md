@@ -1,12 +1,12 @@
 ---
 name: tolkien-translation
-description: Translates English phrases into Tolkien's languages (Quenya, Sindarin, Adûnaic). Use when translating text, composing Elvish poetry, or validating grammar. Invokes eldamo-remote tools to find dictionary words, historical roots, and morphological details.
-compatibility: Requires eldamo-remote MCP server tools to search and retrieve lexicon entries.
+description: Translates English phrases into Tolkien's languages (Quenya, Sindarin, Adûnaic). Use when translating text, composing Elvish poetry, or validating grammar. Invokes Eldamo MCP server tools to find dictionary words, historical roots, and morphological details.
+compatibility: Requires Eldamo MCP server tools (enquire_lexicon) to search and retrieve lexicon entries.
 ---
 
 # Tolkien Elvish Translation & Composition Skill
 
-Use this skill to translate English text into Quenya or Sindarin, compose grammatical Elvish phrases/poetry, or validate the structure of proposed Elvish writing. It leverages the connected `eldamo-remote` MCP server tools to search Paul Strack's lexicon Compilation with absolute accuracy.
+Use this skill to translate English text into Quenya or Sindarin, compose grammatical Elvish phrases/poetry, or validate the structure of proposed Elvish writing. It leverages the connected Eldamo MCP server tools to search Paul Strack's lexicon compilation with absolute accuracy.
 
 ---
 
@@ -15,7 +15,7 @@ Use this skill to translate English text into Quenya or Sindarin, compose gramma
 Follow this multi-step workflow to produce grammatically valid, Tolkien-accurate translations:
 
 ### Step 1: Lexicon Sourcing
-Identify the core semantic concepts in the English phrase and use `eldamo-remote_enquire_lexicon` to find candidate Elvish words.
+Identify the core semantic concepts in the English phrase and use `enquire_lexicon` to find candidate Elvish words.
 * Filter by language (`q` for Quenya, `s` for Sindarin) to prevent blending dialects.
 * Look for primary words in Tolkien's later writings (marked with `category: "primary"`), prioritizing them over early Gnomish or Qenya lexicon words unless no later alternative exists.
 

@@ -35,6 +35,71 @@ func IsTranslateRequest(msg *a2a.Message) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(b.String())), "translate")
 }
 
+// toLowerASCII lowercases a single ASCII byte; non-ASCII bytes are unchanged.
+func toLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// hasPrefixASCIIFold reports whether s begins with asciiPrefix (which must be
+// lowercase ASCII) ignoring ASCII case, avoiding UTF-8 byte-length shifts from
+// full Unicode case folding.
+func hasPrefixASCIIFold(s, asciiPrefix string) bool {
+	if len(s) < len(asciiPrefix) {
+		return false
+	}
+	for i := 0; i < len(asciiPrefix); i++ {
+		if toLowerASCII(s[i]) != asciiPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSuffixASCIIFold reports whether s ends with asciiSuffix (lowercase ASCII)
+// ignoring ASCII case.
+func hasSuffixASCIIFold(s, asciiSuffix string) bool {
+	if len(s) < len(asciiSuffix) {
+		return false
+	}
+	offset := len(s) - len(asciiSuffix)
+	for i := 0; i < len(asciiSuffix); i++ {
+		if toLowerASCII(s[offset+i]) != asciiSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// indexFoldASCII returns the byte index of the first ASCII-case-insensitive
+// occurrence of asciiSub (which must be lowercase ASCII) in s, or -1 if absent.
+// Because ASCII bytes (< 0x80) never appear inside multi-byte UTF-8 sequences,
+// the returned index is always a valid UTF-8 byte boundary in s.
+func indexFoldASCII(s, asciiSub string) int {
+	n := len(asciiSub)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			if toLowerASCII(s[i+j]) != asciiSub[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 // ParseTranslateRequest extracts the target language and source text.
 func ParseTranslateRequest(msg *a2a.Message) translateRequest {
 	req := translateRequest{sourceLang: "auto", targetLang: "q", targetName: "Quenya"}
@@ -50,24 +115,24 @@ func ParseTranslateRequest(msg *a2a.Message) translateRequest {
 	}
 	raw := strings.TrimSpace(b.String())
 
-	// Strip "translate" trigger.
-	lower := strings.ToLower(raw)
-	lower = strings.TrimPrefix(lower, "translate")
-	raw = raw[len(raw)-len(lower):]
+	// Strip "translate" trigger using ASCII folding so multi-byte Unicode
+	// case-folding expansions (e.g. U+0130 'İ' -> "i\u0307") never shift byte offsets.
+	if hasPrefixASCIIFold(raw, "translate") {
+		raw = raw[len("translate"):]
+	}
 	raw = strings.TrimSpace(raw)
 
 	// Strip leading connector.
 	for _, strip := range []string{"to ", "into ", "in "} {
-		if strings.HasPrefix(strings.ToLower(raw), strip) {
+		if hasPrefixASCIIFold(raw, strip) {
 			raw = raw[len(strip):]
 			break
 		}
 	}
 
 	// Extract language keyword + strip preceding connector.
-	lowerRaw := strings.ToLower(raw)
 	for kw, code := range TargetLanguageKeywords {
-		if idx := strings.Index(lowerRaw, kw); idx >= 0 {
+		if idx := indexFoldASCII(raw, kw); idx >= 0 {
 			req.targetLang = code
 			if code == "q" {
 				req.targetName = "Quenya"
@@ -76,7 +141,7 @@ func ParseTranslateRequest(msg *a2a.Message) translateRequest {
 			}
 			before := strings.TrimRight(raw[:idx], " ")
 			for _, conn := range []string{" to", " into", " in"} {
-				if strings.HasSuffix(strings.ToLower(before), conn) {
+				if hasSuffixASCIIFold(before, conn) {
 					before = before[:len(before)-len(conn)]
 					break
 				}

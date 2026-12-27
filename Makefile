@@ -20,12 +20,12 @@ build:
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(ADMIN_PATH) ./cmd/eldamo-admin/
 	@echo "✓ Build complete."
 
-## run: Run the server locally in unprotected mode
+## run: Run the server locally with OAuth enabled (requires JWT_SIGNING_KEY and GCP credentials)
 run: build
 	@echo "Starting server locally..."
 	./$(BINARY_PATH)
 
-## run-dev: Run the server locally with authentication bypass
+## run-dev: Run the server locally in unprotected mode (AUTH_BYPASS=true, no GCP credentials required)
 run-dev: build
 	@echo "Starting server locally with AUTH_BYPASS=true..."
 	AUTH_BYPASS=true ./$(BINARY_PATH)

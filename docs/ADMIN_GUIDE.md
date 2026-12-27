@@ -124,7 +124,7 @@ Our server verifies specific scopes inside the signed `MITHLOND_ACCESS_TOKEN` JW
 | `skill:name-generate` | **Baseline** | `name-generate` skill | Execute deterministic Elvish personal, place, and weapon compounding. (Free, deterministic) |
 | `skill:translate` | *Upgrade* | `translate` skill | Execute LLM-grounded translation into Quenya or Sindarin. (External LLM API) |
 | `skill:neologism` | *Upgrade* | `neologism` skill | Execute two-path neologism creation with 100-point phonotactic scoring. (External LLM API) |
-| `audio:generate` | *Upgrade* | `render_elvish_audio` *(reserved)* | Upgrade-tier scope tracked in user records for the Kokoro-based G2P/TTS neural pronunciation proxy. **Note:** Currently, MCP tool calls are gated at the transport layer by `lexicon:read`; per-tool `audio:generate` enforcement is not yet wired in `renderElvishAudioHandler`. |
+| `audio:generate` | *Upgrade* | `render_elvish_audio` | Upgrade-tier scope enforced per-tool inside `renderElvishAudioHandler` for the Kokoro-based G2P/TTS neural pronunciation proxy. |
 
 ---
 

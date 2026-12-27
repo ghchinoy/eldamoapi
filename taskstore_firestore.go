@@ -278,7 +278,20 @@ func (s *FirestoreTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest
 		}
 	}
 
-	// Shape each task per the request options.
+	result := shapeListedTasks(tasks, req)
+
+	return &a2a.ListTasksResponse{
+		Tasks:     result,
+		TotalSize: len(result),
+		PageSize:  pageSize,
+		// NextPageToken: ""  — cursor pagination is a future enhancement
+	}, nil
+}
+
+// shapeListedTasks applies IncludeArtifacts and HistoryLength response shaping
+// to a slice of tasks without mutating the source records. Non-positive
+// HistoryLength values clear history cleanly rather than slicing out of bounds.
+func shapeListedTasks(tasks []*a2a.Task, req *a2a.ListTasksRequest) []*a2a.Task {
 	result := make([]*a2a.Task, len(tasks))
 	for i, t := range tasks {
 		shaped := *t
@@ -287,7 +300,7 @@ func (s *FirestoreTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest
 		}
 		if req.HistoryLength != nil {
 			hl := *req.HistoryLength
-			if hl == 0 {
+			if hl <= 0 {
 				shaped.History = nil
 			} else if len(shaped.History) > hl {
 				shaped.History = shaped.History[len(shaped.History)-hl:]
@@ -295,11 +308,5 @@ func (s *FirestoreTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest
 		}
 		result[i] = &shaped
 	}
-
-	return &a2a.ListTasksResponse{
-		Tasks:     result,
-		TotalSize: len(result),
-		PageSize:  pageSize,
-		// NextPageToken: ""  — cursor pagination is a future enhancement
-	}, nil
+	return result
 }

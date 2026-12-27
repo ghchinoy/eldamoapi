@@ -220,6 +220,31 @@ func TestParseTranslateRequest(t *testing.T) {
 			t.Errorf("nil: want default q, got %s", req.targetLang)
 		}
 	})
+
+	t.Run("unicode case folding does not panic", func(t *testing.T) {
+		// U+0130 ('İ', 2 UTF-8 bytes) lowercases to "i\u0307" (3 UTF-8 bytes),
+		// shifting byte offsets relative to the original string.
+		cases := []struct {
+			input    string
+			wantLang string
+			wantText string
+		}{
+			{"İ", "q", "İ"},
+			{"İİİİİ", "q", "İİİİİ"},
+			{"translate İstanbúl to Sindarin", "s", "İstanbúl"},
+			{"İtranslate to Quenya: starlight", "q", "İtranslate: starlight"},
+			{"TRANSLATE İstanbúl İİ to Quenya", "q", "İstanbúl İİ"},
+		}
+		for _, tc := range cases {
+			req := ParseTranslateRequest(msg(tc.input))
+			if req.targetLang != tc.wantLang {
+				t.Errorf("ParseTranslateRequest(%q).targetLang = %q, want %q", tc.input, req.targetLang, tc.wantLang)
+			}
+			if req.sourceText != tc.wantText {
+				t.Errorf("ParseTranslateRequest(%q).sourceText = %q, want %q", tc.input, req.sourceText, tc.wantText)
+			}
+		}
+	})
 }
 
 // ── TestIsUsableWord ──────────────────────────────────────────────────────────

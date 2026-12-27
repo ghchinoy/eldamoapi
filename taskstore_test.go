@@ -80,6 +80,55 @@ func TestTaskstoreInMemoryIsolation(t *testing.T) {
 	t.Log("✓ In-memory store correctly isolates tasks across instances (expected limitation)")
 }
 
+func TestShapeListedTasks_HistoryLength(t *testing.T) {
+	baseTask := func() *a2a.Task {
+		return &a2a.Task{
+			ID:        "task-1",
+			ContextID: "ctx-1",
+			Artifacts: []*a2a.Artifact{{ID: "art-1"}},
+			History: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("m1")),
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("m2")),
+				a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("m3")),
+			},
+		}
+	}
+
+	intPtr := func(v int) *int { return &v }
+
+	tests := []struct {
+		name             string
+		historyLength    *int
+		includeArtifacts bool
+		wantHistoryLen   int
+		wantArtifactsLen int
+	}{
+		{"negative historyLength clears history without panic", intPtr(-5), false, 0, 0},
+		{"-1 historyLength clears history without panic", intPtr(-1), true, 0, 1},
+		{"zero historyLength clears history", intPtr(0), false, 0, 0},
+		{"positive historyLength keeps tail", intPtr(2), false, 2, 0},
+		{"nil historyLength preserves all", nil, true, 3, 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shapeListedTasks([]*a2a.Task{baseTask()}, &a2a.ListTasksRequest{
+				HistoryLength:    tc.historyLength,
+				IncludeArtifacts: tc.includeArtifacts,
+			})
+			if len(got) != 1 {
+				t.Fatalf("shapeListedTasks() len = %d, want 1", len(got))
+			}
+			if len(got[0].History) != tc.wantHistoryLen {
+				t.Errorf("history len = %d, want %d", len(got[0].History), tc.wantHistoryLen)
+			}
+			if len(got[0].Artifacts) != tc.wantArtifactsLen {
+				t.Errorf("artifacts len = %d, want %d", len(got[0].Artifacts), tc.wantArtifactsLen)
+			}
+		})
+	}
+}
+
 // ── TestTaskstoreFirestoreRoundtrip ──────────────────────────────────────────
 
 // TestTaskstoreFirestoreRoundtrip verifies Create → Get across two separate

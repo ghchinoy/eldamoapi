@@ -70,7 +70,7 @@ When joining words in Sindarin, you must handle consonant clashes and mutations:
 ## 4. Construction Workflow
 
 1.  **Etymological Root Search & Historical Pathing:**
-    *   Use `eldamo-remote_enquire_lexicon` to find core primitive roots (e.g., √YAB for "fruit", √KEM for "earth").
+    *   Use `enquire_lexicon` to find core primitive roots (e.g., √YAB for "fruit", √KEM for "earth").
     *   Reconstruct step-by-step: `Root (e.g., √PAR) -> Primitive (e.g., *parmā) -> Quenya/Sindarin Child (e.g., parma/parf)`.
 2.  **Word-Family Expansion:**
     *   Do not stop at a single noun. Proactively expand the neologism into its relevant word-family:

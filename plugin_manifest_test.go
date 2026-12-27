@@ -230,6 +230,10 @@ func TestSkillsDiscovery_Valid(t *testing.T) {
 		} else if len(description) > 1024 {
 			t.Errorf("skills/%s/SKILL.md description length (%d) exceeds 1024 char limit", skillDirName, len(description))
 		}
+
+		if strings.Contains(content, "eldamo-remote_enquire_lexicon") {
+			t.Errorf("skills/%s/SKILL.md must reference canonical tool name 'enquire_lexicon', not client-prefixed 'eldamo-remote_enquire_lexicon'", skillDirName)
+		}
 	}
 
 	if skillCount < 4 {

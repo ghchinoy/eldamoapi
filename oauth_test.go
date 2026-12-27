@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -438,4 +439,144 @@ func TestHandleTokenExchange_RefreshTokenRevocation(t *testing.T) {
 			t.Errorf("handleTokenExchange(refresh tv=2) returned empty tokens: %+v", resp)
 		}
 	})
+}
+
+func TestIsVerifiedPreRegEmail(t *testing.T) {
+	tests := []struct {
+		name      string
+		claims    map[string]any
+		wantEmail string
+		wantOK    bool
+	}{
+		{"nil claims", nil, "", false},
+		{"missing email", map[string]any{"email_verified": true}, "", false},
+		{"empty email", map[string]any{"email": "   ", "email_verified": true}, "", false},
+		{"missing email_verified", map[string]any{"email": "elrond@mithlond.com"}, "", false},
+		{"unverified email", map[string]any{"email": "elrond@mithlond.com", "email_verified": false}, "", false},
+		{"verified email", map[string]any{"email": " elrond@mithlond.com ", "email_verified": true}, "elrond@mithlond.com", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEmail, gotOK := isVerifiedPreRegEmail(tc.claims)
+			if gotEmail != tc.wantEmail || gotOK != tc.wantOK {
+				t.Errorf("isVerifiedPreRegEmail(%v) = (%q, %v), want (%q, %v)", tc.claims, gotEmail, gotOK, tc.wantEmail, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestValidateAuthConfig(t *testing.T) {
+	t.Run("fails closed when AUTH_BYPASS is false and JWT_SIGNING_KEY unset", func(t *testing.T) {
+		t.Setenv("JWT_SIGNING_KEY", "")
+		if err := validateAuthConfig(false); err == nil {
+			t.Fatal("validateAuthConfig(false) = nil, want error when JWT_SIGNING_KEY unset")
+		}
+	})
+
+	t.Run("allows unset JWT_SIGNING_KEY when AUTH_BYPASS is true", func(t *testing.T) {
+		t.Setenv("JWT_SIGNING_KEY", "")
+		if err := validateAuthConfig(true); err != nil {
+			t.Fatalf("validateAuthConfig(true) = %v, want nil", err)
+		}
+	})
+
+	t.Run("succeeds when JWT_SIGNING_KEY is set", func(t *testing.T) {
+		t.Setenv("JWT_SIGNING_KEY", "test-secret-key-0123456789abcdef")
+		if err := validateAuthConfig(false); err != nil {
+			t.Fatalf("validateAuthConfig(false) with key = %v, want nil", err)
+		}
+	})
+}
+
+func TestValidateUserRevocation_FailClosed(t *testing.T) {
+	origLookup := revocationUserLookup
+	t.Cleanup(func() { revocationUserLookup = origLookup })
+
+	userCacheMu.Lock()
+	delete(userCache, "deleted-user")
+	delete(userCache, "transient-err-user")
+	userCacheMu.Unlock()
+
+	t.Run("fails closed on NotFound error", func(t *testing.T) {
+		revocationUserLookup = func(_ context.Context, _ string) (*User, error) {
+			return nil, errors.New("rpc error: code = NotFound desc = user deleted")
+		}
+		valid, reason := validateUserRevocation(context.Background(), "deleted-user", 0)
+		if valid {
+			t.Fatal("validateUserRevocation(NotFound) = true, want false (fail closed)")
+		}
+		if reason == "" {
+			t.Error("validateUserRevocation(NotFound) returned empty reason")
+		}
+	})
+
+	t.Run("fails closed on transient Firestore error", func(t *testing.T) {
+		revocationUserLookup = func(_ context.Context, _ string) (*User, error) {
+			return nil, errors.New("rpc error: code = Unavailable desc = backend timeout")
+		}
+		valid, reason := validateUserRevocation(context.Background(), "transient-err-user", 0)
+		if valid {
+			t.Fatal("validateUserRevocation(Unavailable) = true, want false (fail closed)")
+		}
+		if reason == "" {
+			t.Error("validateUserRevocation(Unavailable) returned empty reason")
+		}
+	})
+}
+
+func TestHandleTokenExchange_IssuerIgnoresUntrustedXForwardedHost(t *testing.T) {
+	origLookup := lookupUser
+	origHops := trustedProxyHops
+	t.Cleanup(func() {
+		lookupUser = origLookup
+		trustedProxyHops = origHops
+	})
+
+	trustedProxyHops = 0
+	t.Setenv("PUBLIC_BASE_URL", "")
+	lookupUser = func(_ context.Context, uid string) (*User, error) {
+		return &User{
+			UID:          uid,
+			Active:       true,
+			Roles:        []string{"user"},
+			Scopes:       []string{"lexicon:read"},
+			TokenVersion: 1,
+		}, nil
+	}
+
+	refreshTok := makeTestToken(jwt.SigningMethodHS256, jwtSigningKey, jwt.MapClaims{
+		"sub":       "alice",
+		"client_id": "mcp-client-test",
+		"type":      "refresh",
+		"tv":        1,
+		"exp":       time.Now().Add(24 * time.Hour).Unix(),
+	})
+
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshTok},
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://candir.mithlond.com/api/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Forwarded-Host", "evil.attacker.example")
+	w := httptest.NewRecorder()
+	handleTokenExchange(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleTokenExchange() = %d, want 200 (body: %s)", w.Code, w.Body.String())
+	}
+	var resp TokenResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding TokenResponse failed: %v", err)
+	}
+	parsed, err := jwtParser.Parse(resp.AccessToken, func(_ *jwt.Token) (any, error) {
+		return jwtSigningKey, nil
+	})
+	if err != nil {
+		t.Fatalf("parsing issued access token failed: %v", err)
+	}
+	claims := parsed.Claims.(jwt.MapClaims)
+	if gotIss, _ := claims["iss"].(string); gotIss != "https://candir.mithlond.com" {
+		t.Errorf("issued JWT iss = %q, want %q (must ignore untrusted X-Forwarded-Host)", gotIss, "https://candir.mithlond.com")
+	}
 }

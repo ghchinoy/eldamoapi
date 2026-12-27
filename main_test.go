@@ -1147,8 +1147,9 @@ func TestRenderElvishAudioHandler(t *testing.T) {
 		defer ts.Close()
 
 		t.Setenv("ELVISH_TTS_URL", ts.URL+"/")
+		audioCtx := context.WithValue(t.Context(), claimsKey, bypassClaims)
 
-		callRes, structured, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+		callRes, structured, err := renderElvishAudioHandler(audioCtx, nil, RenderElvishAudioArgs{
 			Text: "Namárië",
 		})
 		if err != nil {
@@ -1194,8 +1195,9 @@ func TestRenderElvishAudioHandler(t *testing.T) {
 		}))
 		defer ts.Close()
 		t.Setenv("ELVISH_TTS_URL", ts.URL)
+		audioCtx := context.WithValue(t.Context(), claimsKey, bypassClaims)
 
-		_, structured, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+		_, structured, err := renderElvishAudioHandler(audioCtx, nil, RenderElvishAudioArgs{
 			Text:     "Belegaer",
 			Voice:    "if_sara",
 			Speed:    0.9,
@@ -1223,8 +1225,9 @@ func TestRenderElvishAudioHandler(t *testing.T) {
 		}))
 		defer ts.Close()
 		t.Setenv("ELVISH_TTS_URL", ts.URL)
+		audioCtx := context.WithValue(t.Context(), claimsKey, bypassClaims)
 
-		_, _, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+		_, _, err := renderElvishAudioHandler(audioCtx, nil, RenderElvishAudioArgs{
 			Text:  "Elen",
 			Voice: "bad_voice",
 		})
@@ -1235,12 +1238,51 @@ func TestRenderElvishAudioHandler(t *testing.T) {
 
 	t.Run("returns tool error when ELVISH_TTS_URL unset", func(t *testing.T) {
 		t.Setenv("ELVISH_TTS_URL", "")
-		res, _, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{Text: "Elen"})
+		audioCtx := context.WithValue(t.Context(), claimsKey, bypassClaims)
+		res, _, err := renderElvishAudioHandler(audioCtx, nil, RenderElvishAudioArgs{Text: "Elen"})
 		if err != nil {
 			t.Fatalf("renderElvishAudioHandler(unset URL) returned protocol error %v, want IsError result", err)
 		}
 		if res == nil || !res.IsError {
 			t.Errorf("renderElvishAudioHandler(unset URL) = %+v, want IsError=true", res)
+		}
+	})
+
+	t.Run("rejects callers lacking audio:generate scope without hitting backend", func(t *testing.T) {
+		called := false
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer ts.Close()
+		t.Setenv("ELVISH_TTS_URL", ts.URL)
+
+		cases := []struct {
+			name string
+			ctx  context.Context
+		}{
+			{"missing claims", t.Context()},
+			{"lexicon:read only", context.WithValue(t.Context(), claimsKey, jwt.MapClaims{
+				"sub":    "reader-only",
+				"scopes": []any{"lexicon:read"},
+			})},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, structured, err := renderElvishAudioHandler(tc.ctx, nil, RenderElvishAudioArgs{Text: "Elen"})
+				if err != nil {
+					t.Fatalf("renderElvishAudioHandler(%s) protocol err = %v, want IsError result", tc.name, err)
+				}
+				if res == nil || !res.IsError {
+					t.Fatalf("renderElvishAudioHandler(%s) = %+v, want IsError=true", tc.name, res)
+				}
+				if structured != nil {
+					t.Errorf("renderElvishAudioHandler(%s) structured = %+v, want nil", tc.name, structured)
+				}
+				if called {
+					t.Errorf("renderElvishAudioHandler(%s) contacted TTS backend despite missing audio:generate scope", tc.name)
+				}
+			})
 		}
 	})
 }

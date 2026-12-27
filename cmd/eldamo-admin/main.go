@@ -685,10 +685,9 @@ var tokenCmd = &cobra.Command{
 }
 
 func generateToken(uid string) (string, error) {
-	key := os.Getenv("JWT_SIGNING_KEY")
+	key := strings.TrimSpace(os.Getenv("JWT_SIGNING_KEY"))
 	if key == "" {
-		log.Printf("[Admin] WARNING: JWT_SIGNING_KEY not set; using fallback dev signing key.")
-		key = "temporary-dev-signing-key-mithlond"
+		return "", fmt.Errorf("JWT_SIGNING_KEY environment variable is required (run: set -a; source .env; set +a; make token)")
 	}
 
 	claims := jwt.MapClaims{

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -135,6 +136,17 @@ func normalizeTTSLanguage(raw string) string {
 }
 
 func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, args RenderElvishAudioArgs) (*mcp.CallToolResult, *RenderElvishAudioResult, error) {
+	claims, ok := ClaimsFromContext(ctx)
+	if !ok || !authorizeScopes(claims, "audio:generate") {
+		log.Printf("[Tool Result] render_elvish_audio: rejected: missing required scope audio:generate")
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: insufficient scope — rendering Elvish audio requires the 'audio:generate' scope."},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
 	voice := strings.TrimSpace(args.Voice)
 	if voice == "" {
 		voice = "ef_dora"
@@ -842,7 +854,7 @@ func createMCPServer() *mcp.Server {
 		Description: "Generates grammatically correct, historically authentic Tolkien Elvish names for characters, places, stars, or weapons.",
 		Arguments: []*mcp.PromptArgument{
 			{Name: "concepts", Title: "Name Concepts", Description: "Keywords or concepts for the name (e.g., 'star silver')", Required: true},
-			{Name: "language", Title: "Language", Description: "Optional language ('quenya' or 'sindarin')"},
+			{Name: "language", Title: "Language", Description: "Optional language filter ('q' for Quenya, 's' for Sindarin)"},
 			{Name: "gender", Title: "Gender/Type", Description: "Optional gender or category (masculine, feminine, place, celestial)"},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
@@ -876,7 +888,7 @@ func createMCPServer() *mcp.Server {
 		Description: "Guides the creation of Neo-Elvish vocabulary using two stylistic paths, the Anchorage Protocol, and a 100-point scoring matrix.",
 		Arguments: []*mcp.PromptArgument{
 			{Name: "concept", Title: "Concept to Coin", Description: "The modern concept or term to construct an Elvish word for (e.g., 'hover-board')", Required: true},
-			{Name: "language", Title: "Language", Description: "Optional target language ('quenya' or 'sindarin')"},
+			{Name: "language", Title: "Language", Description: "Optional target language ('q' for Quenya, 's' for Sindarin)"},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		concept := req.Params.Arguments["concept"]
@@ -905,7 +917,7 @@ func createMCPServer() *mcp.Server {
 		Description: "Builds a combined diachronic etymological DAG and synchronic morphological word-formation diagram using get_etymology_graph and semantic Graphviz DOT with the bundled Mithlond theme.",
 		Arguments: []*mcp.PromptArgument{
 			{Name: "word", Title: "Word or Neologism", Description: "The Elvish word, name, or neologism to chart (e.g., '*sailindië', 'Saelind', 'Elendil')", Required: true},
-			{Name: "language", Title: "Language", Description: "Optional target language ('quenya', 'sindarin', or 'both')"},
+			{Name: "language", Title: "Language", Description: "Optional target language ('q' for Quenya, 's' for Sindarin, or 'both')"},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		word := req.Params.Arguments["word"]
@@ -1115,6 +1127,13 @@ func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.
 }
 
 func main() {
+	showVersion := flag.Bool("version", false, "Print server version and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Printf("eldamo-mcp-server %s\n", agentCardVersion)
+		return
+	}
+
 	logger := telemetry.NewLogger()
 	slog.SetDefault(logger)
 
@@ -1125,8 +1144,18 @@ func main() {
 	}
 	trustedProxyHops = hops
 
-	logger.Info("initializing Firebase and Firestore clients")
-	initFirebase()
+	authBypass := os.Getenv("AUTH_BYPASS") == "true"
+	if err := validateAuthConfig(authBypass); err != nil {
+		logger.Error("invalid authentication configuration", "error", err)
+		os.Exit(1)
+	}
+
+	if authBypass {
+		logger.Warn("AUTH_BYPASS=true: skipping Firebase/Firestore initialization and disabling OAuth verification")
+	} else {
+		logger.Info("initializing Firebase and Firestore clients")
+		initFirebase()
+	}
 
 	logger.Info("initializing Eldamo in-memory index")
 	rawBytes, err := data.GetJSONL()

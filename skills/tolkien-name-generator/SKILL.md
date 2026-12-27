@@ -1,12 +1,12 @@
 ---
 name: tolkien-name-generator
-description: Generates grammatically correct, historically authentic Tolkien Elvish names for people, places, weapons, or stars. Use when creating fictional names, compounding roots, or translating modern names into Elvish. Invokes eldamo-remote tools to find matching vocabulary roots and grammatical suffixes.
-compatibility: Requires eldamo-remote MCP server tools to search and validate lexicon roots.
+description: Generates grammatically correct, historically authentic Tolkien Elvish names for people, places, weapons, or stars. Use when creating fictional names, compounding roots, or translating modern names into Elvish. Invokes Eldamo MCP server tools to find matching vocabulary roots and grammatical suffixes.
+compatibility: Requires Eldamo MCP server tools (enquire_lexicon) to search and validate lexicon roots.
 ---
 
 # Tolkien Elvish Name Generation & Compounding Skill
 
-Use this skill to generate authentic, linguistically sound names in Quenya or Sindarin for characters, places, weapons, houses, or celestial bodies. It utilizes the `eldamo-remote` MCP server tools to discover precise linguistic roots and apply historical Elvish compounding rules.
+Use this skill to generate authentic, linguistically sound names in Quenya or Sindarin for characters, places, weapons, houses, or celestial bodies. It utilizes the Eldamo MCP server tools to discover precise linguistic roots and apply historical Elvish compounding rules.
 
 ---
 
@@ -58,9 +58,9 @@ When joining consonants at the compound boundary, they must assimilate to make p
 **Goal: Generate a Sindarin name for a sword meaning "Grey-flame"**
 
 1. **Find Noun & Adjective Roots:**
-   * Invoke `eldamo-remote_enquire_lexicon query='grey' language='s'`.
+   * Invoke `enquire_lexicon` with `query="grey"` and `language="s"`.
      * Candidates: *mith* (grey, pale grey), *thuin* (grey). Let's select **`mith`**.
-   * Invoke `eldamo-remote_enquire_lexicon query='flame' language='s'`.
+   * Invoke `enquire_lexicon` with `query="flame"` and `language="s"`.
      * Candidates: *lacho* (to leap as flame), *naur* (flame, fire). Let's select **`naur`**.
 2. **Compound the Roots:**
    * Compound: *Mith* + *naur*.

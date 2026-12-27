@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -447,10 +448,36 @@ type AuthCallbackPayload struct {
 	CodeChallenge string `json:"code_challenge,omitempty"`
 }
 
+// isVerifiedPreRegEmail returns the normalized non-empty email from Firebase
+// ID token claims only when the token explicitly asserts email_verified=true.
+// This prevents unverified Firebase accounts from claiming pre-registered records.
+func isVerifiedPreRegEmail(claims map[string]any) (string, bool) {
+	if claims == nil {
+		return "", false
+	}
+	email, ok := claims["email"].(string)
+	if !ok {
+		return "", false
+	}
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "", false
+	}
+	verified, ok := claims["email_verified"].(bool)
+	if !ok || !verified {
+		return "", false
+	}
+	return email, true
+}
+
 // handleAuthCallback handles secure user authentication callback from the frontend SPA.
 func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if firebaseAuth == nil || firestoreClient == nil {
+		http.Error(w, "OAuth authentication is unavailable in local auth-bypass mode", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -472,30 +499,34 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	// 1.5. Check if user is authorized in Firestore
 	user, err := getUser(r.Context(), decodedToken.UID)
 
-	// Pre-registration logic: If user not found, check if email is pre-registered
+	// Pre-registration logic: If user not found, check if verified email is pre-registered
 	if err != nil {
-		// Attempt to find by email with an empty UID (unactivated pre-registration)
-		query := firestoreClient.Collection("authorized_users").Where("email", "==", decodedToken.Claims["email"]).Where("uid", "==", "").Documents(r.Context())
-		doc, qErr := query.Next()
-		if qErr == nil {
-			// Found a pre-registered email — activate by linking their Firebase UID.
-			if _, uErr := doc.Ref.Update(r.Context(), []firestore.Update{
-				{Path: "uid", Value: decodedToken.UID},
-				{Path: "active", Value: true},
-			}); uErr == nil {
-				// Read the user directly from the existing (email-keyed) document
-				// snapshot rather than calling getUser(uid), which would look up a
-				// UID-keyed document that was never created.
-				var activated User
-				if dErr := doc.DataTo(&activated); dErr == nil {
-					activated.UID = decodedToken.UID
-					activated.Active = true
-					user, err = &activated, nil
-					log.Printf("[OAuth] Pre-registered user %q (%s) activated on first login", decodedToken.UID, activated.Email)
+		if verifiedEmail, ok := isVerifiedPreRegEmail(decodedToken.Claims); ok {
+			// Attempt to find by verified email with an empty UID (unactivated pre-registration)
+			query := firestoreClient.Collection("authorized_users").Where("email", "==", verifiedEmail).Where("uid", "==", "").Documents(r.Context())
+			doc, qErr := query.Next()
+			if qErr == nil {
+				// Found a pre-registered email — activate by linking their Firebase UID.
+				if _, uErr := doc.Ref.Update(r.Context(), []firestore.Update{
+					{Path: "uid", Value: decodedToken.UID},
+					{Path: "active", Value: true},
+				}); uErr == nil {
+					// Read the user directly from the existing (email-keyed) document
+					// snapshot rather than calling getUser(uid), which would look up a
+					// UID-keyed document that was never created.
+					var activated User
+					if dErr := doc.DataTo(&activated); dErr == nil {
+						activated.UID = decodedToken.UID
+						activated.Active = true
+						user, err = &activated, nil
+						log.Printf("[OAuth] Pre-registered user %q (%s) activated on first login", decodedToken.UID, activated.Email)
+					}
+				} else {
+					log.Printf("[OAuth] Failed to activate pre-registered user %q: %v", verifiedEmail, uErr)
 				}
-			} else {
-				log.Printf("[OAuth] Failed to activate pre-registered user %q: %v", decodedToken.Claims["email"], uErr)
 			}
+		} else {
+			log.Printf("[OAuth] Skipping pre-registration email lookup for UID %q: missing or unverified email claim", decodedToken.UID)
 		}
 	}
 
@@ -513,7 +544,7 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	clientMeta, err := resolveClient(r.Context(), payload.ClientID)
 	if err != nil {
 		log.Printf("[OAuth] Client validation failed for %s: %v", payload.ClientID, err)
-		http.Error(w, fmt.Sprintf("Client validation failed: %s", err.Error()), http.StatusForbidden)
+		http.Error(w, "Client validation failed", http.StatusForbidden)
 		return
 	}
 
@@ -592,15 +623,34 @@ var (
 )
 
 func getJWTSigningKey() string {
-	key := os.Getenv("JWT_SIGNING_KEY")
+	key := strings.TrimSpace(os.Getenv("JWT_SIGNING_KEY"))
 	if key == "" {
 		if os.Getenv("K_SERVICE") != "" {
 			log.Fatal("[Auth] FATAL: Running in production (K_SERVICE is set) without JWT_SIGNING_KEY environment variable!")
 		}
-		log.Printf("[Auth] WARNING: JWT_SIGNING_KEY not set. Using insecure fallback dev signing key.")
-		key = "temporary-dev-signing-key-mithlond"
+		// Never fall back to a static hardcoded secret. Generate a per-process
+		// cryptographically random key for unit tests and AUTH_BYPASS mode;
+		// validateAuthConfig enforces an explicit JWT_SIGNING_KEY for real
+		// server runs when AUTH_BYPASS != "true".
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			log.Fatalf("[Auth] FATAL: Failed to generate ephemeral signing key: %v", err)
+		}
+		return hex.EncodeToString(buf)
 	}
 	return key
+}
+
+// validateAuthConfig enforces that JWT_SIGNING_KEY is explicitly configured
+// whenever the server runs with authentication enabled (AUTH_BYPASS != "true").
+func validateAuthConfig(authBypass bool) error {
+	if authBypass {
+		return nil
+	}
+	if strings.TrimSpace(os.Getenv("JWT_SIGNING_KEY")) == "" {
+		return errors.New("JWT_SIGNING_KEY environment variable is required when AUTH_BYPASS is not set to \"true\"")
+	}
+	return nil
 }
 
 // userCacheEntry caches user active state and token_version for up to userCacheTTL.
@@ -635,6 +685,11 @@ func extractTokenVersion(claims jwt.MapClaims) int {
 	}
 }
 
+// revocationUserLookup allows unit tests to inject user lookup behavior into
+// validateUserRevocation without requiring a live Firestore client.
+// In production it remains nil and validateUserRevocation uses lookupUser.
+var revocationUserLookup func(ctx context.Context, uid string) (*User, error)
+
 // validateUserRevocation checks if a user is active and whether their token version
 // has been revoked (e.g. tokenVersion in JWT < tokenVersion in Firestore).
 // It caches the user state in-memory for up to userCacheTTL (60s) to keep active
@@ -650,17 +705,22 @@ func validateUserRevocation(ctx context.Context, uid string, tokenVersion int) (
 
 	now := time.Now()
 	if !found || now.After(entry.expiresAt) {
-		// In unit tests or standalone dev mode without Firestore initialized, allow valid tokens
-		if firestoreClient == nil {
-			return true, ""
+		lookup := revocationUserLookup
+		if lookup == nil {
+			// In unit tests without Firestore initialized, allow cryptographically valid tokens.
+			if firestoreClient == nil {
+				return true, ""
+			}
+			lookup = lookupUser
 		}
 
-		// Cache miss or expired — fetch latest from Firestore
-		user, err := getUser(ctx, uid)
+		// Cache miss or expired — fetch latest from Firestore.
+		// Fail closed on any lookup error (including deleted user NotFound or
+		// transient backend errors) so revoked/deleted accounts cannot bypass checks.
+		user, err := lookup(ctx, uid)
 		if err != nil {
-			// Log transient Firestore lookup error and allow cryptographically valid token to proceed
-			log.Printf("[Auth] Warning: Firestore lookup for user %s failed during revocation check: %v", uid, err)
-			return true, ""
+			log.Printf("[Auth] Rejecting user %s: Firestore lookup failed during revocation check: %v", uid, err)
+			return false, "Unable to verify user authorization"
 		}
 
 		entry = userCacheEntry{
@@ -744,16 +804,9 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Dynamic base URL / issuer
-	scheme := "https"
-	if r.TLS == nil && (strings.HasPrefix(r.Host, "localhost:") || strings.HasPrefix(r.Host, "127.0.0.1:")) {
-		scheme = "http"
-	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	issuer := fmt.Sprintf("%s://%s", scheme, host)
+	// Derive issuer via the proxy-hop-aware requestBaseURL helper (honors
+	// PUBLIC_BASE_URL and TRUSTED_PROXY_HOPS rather than raw X-Forwarded-Host).
+	issuer := requestBaseURL(r)
 
 	w.Header().Set("Content-Type", "application/json")
 
@@ -768,6 +821,10 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 
 	switch grantType {
 	case "authorization_code":
+		if firestoreClient == nil {
+			oauthError(http.StatusServiceUnavailable, "temporarily_unavailable", "Authorization code exchange is unavailable in local auth-bypass mode")
+			return
+		}
 		// codeTail is a short, non-sensitive suffix used to correlate log lines for a
 		// single code across requests without printing the whole (one-time-use) code.
 		codeTail := code
