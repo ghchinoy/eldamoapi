@@ -99,17 +99,48 @@ else
     exit 1
 fi
 
-# 5. Check 3: Valid Auth Access (JWT Verification)
-echo "Check 3: Testing valid JWT access..."
+# 5. Check 2c: Fail-closed revocation check (unregistered UID must get 401)
+echo -n "Check 2c: Fail-closed Auth (unregistered UID rejected with 401)... "
+UNREG_TOKEN=$(go run "$PROJECT_ROOT/cmd/eldamo-admin" token post-deploy-check-unregistered --raw)
+UNREG_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: Bearer $UNREG_TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"skills/list"}' \
+    "$SERVICE_URL/mcp")
+if [ "$UNREG_STATUS" -eq 401 ]; then
+    echo "✅ PASS (Fail-closed revocation active, returned 401 Unauthorized)"
+else
+    echo "❌ FAIL (Expected 401 for unregistered UID, got $UNREG_STATUS)"
+    exit 1
+fi
+
+# 6. Check 3: Valid Auth Access (JWT Verification + Streamable HTTP & SSE)
+POST_DEPLOY_UID="${POST_DEPLOY_UID:-test-uid}"
+echo "Check 3: Testing valid JWT access (UID=$POST_DEPLOY_UID)..."
 echo "Generating secure access token via eldamo-admin..."
-TOKEN=$(go run "$PROJECT_ROOT/cmd/eldamo-admin" token post-deploy-check)
+TOKEN=$(go run "$PROJECT_ROOT/cmd/eldamo-admin" token "$POST_DEPLOY_UID" --raw)
 
 if [ -z "$TOKEN" ]; then
     echo "❌ Error: Failed to generate local test token."
     exit 1
 fi
 
-echo "Sending authenticated request to legacy SSE endpoint (/sse)..."
+echo -n "Check 3a: Streamable HTTP skills/list (omitted params regression check)... "
+SKILLS_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"skills/list"}' \
+    "$SERVICE_URL/mcp")
+if [ "$SKILLS_STATUS" -eq 200 ]; then
+    echo "✅ PASS (Status 200)"
+else
+    echo "❌ FAIL (Expected 200 on /mcp skills/list without params, got $SKILLS_STATUS)"
+    exit 1
+fi
+
+echo "Check 3b: Sending authenticated request to legacy SSE endpoint (/sse)..."
 # We use a standard GET request with a 3-second timeout to capture headers of the active stream
 SSE_HEADER=$(curl -s -i \
     -H "Authorization: Bearer $TOKEN" \

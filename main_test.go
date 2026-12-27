@@ -892,6 +892,13 @@ func TestStreamableHTTPClient_ModernCapabilities(t *testing.T) {
 	if resCache.TTLMs != eldamoResourceCacheTTLMs || resCache.CacheScope != "public" {
 		t.Errorf("setEldamoCacheablePolicy(ReadResource) = %+v, want ttl=%d scope=public", resCache, eldamoResourceCacheTTLMs)
 	}
+
+	// Regression: typed-nil params (e.g. JSON-RPC request omitting "params") must not panic.
+	var nilParamsCache mcp.Cacheable
+	setEldamoCacheablePolicy(t.Context(), &mcp.ServerRequest[*mcp.ReadResourceParams]{Params: nil}, &nilParamsCache)
+	if nilParamsCache.TTLMs != eldamoListCacheTTLMs {
+		t.Errorf("setEldamoCacheablePolicy(nil ReadResourceParams) TTLMs = %d, want %d", nilParamsCache.TTLMs, eldamoListCacheTTLMs)
+	}
 }
 
 func TestSEP2640SkillsExtension(t *testing.T) {
@@ -908,12 +915,15 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 
 	postRPC := func(id int, method string, params map[string]any, mcpName string) (int, map[string]any) {
 		t.Helper()
-		raw, err := json.Marshal(map[string]any{
+		payload := map[string]any{
 			"jsonrpc": "2.0",
 			"id":      id,
 			"method":  method,
-			"params":  params,
-		})
+		}
+		if params != nil {
+			payload["params"] = params
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatalf("json.Marshal(%s) failed: %v", method, err)
 		}
@@ -994,6 +1004,46 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 	skillList := listRes["skills"].([]any)
 	if len(skillList) != 4 {
 		t.Fatalf("skills/list count = %d, want 4", len(skillList))
+	}
+
+	// 2b. Regression (mcpkit v0.2.4): skills/list omitting "params" must not panic
+	// inside telemetry.extractClientInfo or setEldamoCacheablePolicy.
+	// With MCP-Protocol-Version: 2026-07-28 it returns a clean -32602 validation error.
+	_, v26BareRaw := postRPC(20, "skills/list", nil, "")
+	if errObj, ok := v26BareRaw["error"].(map[string]any); !ok || errObj["code"] != float64(-32602) {
+		t.Fatalf("skills/list(no-params, v26) = %v, want JSON-RPC -32602 error without panic", v26BareRaw)
+	}
+	// Without the v26 header, omitting "params" succeeds and lists all 4 skills.
+	bareReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":21,"method":"skills/list"}`))
+	if err != nil {
+		t.Fatalf("http.NewRequest(bare skills/list) failed: %v", err)
+	}
+	bareReq.Header.Set("Content-Type", "application/json")
+	bareReq.Header.Set("Accept", "application/json, text/event-stream")
+	bareResp, err := http.DefaultClient.Do(bareReq)
+	if err != nil {
+		t.Fatalf("POST bare skills/list failed: %v", err)
+	}
+	defer func() { _ = bareResp.Body.Close() }()
+	if bareResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST bare skills/list status = %d, want 200", bareResp.StatusCode)
+	}
+	var bareBuf bytes.Buffer
+	_, _ = bareBuf.ReadFrom(bareResp.Body)
+	bareLine := bareBuf.String()
+	for line := range strings.SplitSeq(bareBuf.String(), "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			bareLine = after
+			break
+		}
+	}
+	var bareOut map[string]any
+	if err := json.Unmarshal([]byte(bareLine), &bareOut); err != nil {
+		t.Fatalf("unmarshal bare skills/list (%q) failed: %v", bareBuf.String(), err)
+	}
+	bareRes := requireResult("skills/list(bare)", bareOut)
+	if got := len(bareRes["skills"].([]any)); got != 4 {
+		t.Fatalf("skills/list(bare) count = %d, want 4", got)
 	}
 
 	// 3. skills/get returns skill://etymology-diagram/SKILL.md and -32602 for unknown URI.

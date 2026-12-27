@@ -1015,9 +1015,12 @@ func createMCPServer() *mcp.Server {
 // lexicon stats, skill:// resources, and catalog lists are immutable for the
 // lifetime of a deployment.
 func setEldamoCacheablePolicy(_ context.Context, req mcp.Request, cacheable *mcp.Cacheable) {
+	if req == nil {
+		return
+	}
 	switch p := req.GetParams().(type) {
 	case *mcp.ReadResourceParams:
-		if mcpskills.IsSkillResourceURI(p.URI) || strings.HasPrefix(p.URI, "eldamo://") {
+		if p != nil && (mcpskills.IsSkillResourceURI(p.URI) || strings.HasPrefix(p.URI, "eldamo://")) {
 			cacheable.TTLMs = eldamoResourceCacheTTLMs
 			cacheable.CacheScope = "public"
 			return
