@@ -33,6 +33,6 @@ jobs:
           go build ./cmd/eldamo-admin/
 
       - name: Lint (golangci-lint)
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
