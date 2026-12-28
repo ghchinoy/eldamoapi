@@ -180,7 +180,7 @@ func (idx *Index) BuildEtymologyGraph(seedIDs []string, direction string, maxDep
 			edges = append(edges, EtymologyEdge{
 				From: ancID,
 				To:   childID,
-				Kind: "diachronic",
+				Kind: idx.EdgeKind(ancID, childID),
 			})
 		}
 	}
@@ -293,15 +293,24 @@ func (g *EtymologyGraph) RenderLustrousDOT(title string) string {
 		b.WriteString("  }\n\n")
 	}
 
+	hasElementEdge := false
 	for _, e := range g.Edges {
 		fromID := dotNodeID(e.From)
 		toID := dotNodeID(e.To)
+		var attrs []string
 		switch nodeCluster[e.To] {
 		case "quenya":
-			fmt.Fprintf(&b, "  %s -> %s [class=\"cat-cobalt\"];\n", fromID, toID)
+			attrs = append(attrs, `class="cat-cobalt"`)
 		case "sindarin":
-			fmt.Fprintf(&b, "  %s -> %s [class=\"cat-emerald\"];\n", fromID, toID)
-		default:
+			attrs = append(attrs, `class="cat-emerald"`)
+		}
+		if e.Kind == "element" {
+			hasElementEdge = true
+			attrs = append(attrs, `style="dashed"`)
+		}
+		if len(attrs) > 0 {
+			fmt.Fprintf(&b, "  %s -> %s [%s];\n", fromID, toID, strings.Join(attrs, ", "))
+		} else {
 			fmt.Fprintf(&b, "  %s -> %s;\n", fromID, toID)
 		}
 	}
@@ -313,6 +322,10 @@ func (g *EtymologyGraph) RenderLustrousDOT(title string) string {
 		b.WriteString("    node [label=\"\", width=0.22, height=0.18];\n")
 		b.WriteString("    k1 -> k2 [label=\"diachronic descent\"];\n")
 		b.WriteString("    {rank=same; k1; k2;}\n")
+		if hasElementEdge {
+			b.WriteString("    k3 -> k4 [style=\"dashed\", label=\"compound element\"];\n")
+			b.WriteString("    {rank=same; k3; k4;}\n")
+		}
 		b.WriteString("  }\n")
 	}
 

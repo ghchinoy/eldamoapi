@@ -118,6 +118,7 @@ type LexiconEntrySummary struct {
 	Mark       string   `json:"mark,omitempty"`
 	Vetted     string   `json:"vetted,omitempty"`
 	Derivs     []string `json:"derivs,omitempty"`
+	Elements   []string `json:"elements,omitempty"`
 	Precursors []string `json:"precursors,omitempty"`
 }
 
@@ -148,6 +149,7 @@ type WordDetail struct {
 	NotesCleaned string   `json:"notes_cleaned,omitempty"`
 	Refs         []string `json:"refs,omitempty"`
 	Derivs       []string `json:"derivs,omitempty"`
+	Elements     []string `json:"elements,omitempty"`
 	Precursors   []string `json:"precursors,omitempty"`
 }
 
@@ -168,6 +170,7 @@ func summarizeWord(w *index.FlatWord) *LexiconEntrySummary {
 		Mark:       w.Mark,
 		Vetted:     w.Vetted,
 		Derivs:     w.Derivs,
+		Elements:   w.Elements,
 		Precursors: w.Precursors,
 	}
 }
@@ -212,6 +215,7 @@ func wordDetailFromFlat(w *index.FlatWord) *WordDetail {
 		NotesCleaned: w.NotesCleaned,
 		Refs:         w.Refs,
 		Derivs:       w.Derivs,
+		Elements:     w.Elements,
 		Precursors:   w.Precursors,
 	}
 }

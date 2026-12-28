@@ -104,3 +104,43 @@ func TestRenderLustrousDOT_SemanticInvariants(t *testing.T) {
 		t.Errorf("Lustrous DOT must not contain inline fontname attributes:\n%s", dot)
 	}
 }
+
+func TestBuildEtymologyGraph_TypedElementEdgesAndDashedDOT(t *testing.T) {
+	sample := []byte(`{"id":"1","word":"PEL","language":"p","speech":"root","gloss":"fence"}
+{"id":"2","word":"pêl","language":"s","speech":"n","gloss":"fenced field","derivs":["PEL"],"deriv_ids":["1"]}
+{"id":"3","word":"dôr","language":"s","speech":"n","gloss":"land"}
+{"id":"4","word":"Pelennor","language":"s","speech":"place-name","gloss":"Fenced Land","elements":["s. pêl","s. dôr"],"element_ids":["2","3"]}
+`)
+	idx, err := NewIndex(sample)
+	if err != nil {
+		t.Fatalf("NewIndex failed: %v", err)
+	}
+
+	anchors := idx.GetRootAnchors("1")
+	if len(anchors) != 1 || anchors[0].ID != "4" {
+		t.Fatalf("GetRootAnchors(PEL) = %+v, want [Pelennor (4)]", anchors)
+	}
+
+	g := idx.BuildEtymologyGraph([]string{"4"}, "ancestors", 3, 20)
+	if len(g.Edges) != 3 {
+		t.Fatalf("expected 3 edges (1->2 diachronic, 2->4 element, 3->4 element), got %d: %+v", len(g.Edges), g.Edges)
+	}
+	if got := idx.EdgeKind("1", "2"); got != "diachronic" {
+		t.Errorf("EdgeKind(1,2) = %q, want diachronic", got)
+	}
+	if got := idx.EdgeKind("2", "4"); got != "element" {
+		t.Errorf("EdgeKind(2,4) = %q, want element", got)
+	}
+
+	dot := g.RenderLustrousDOT("Pelennor · lineage")
+	for _, want := range []string{
+		`w_1 -> w_2 [class="cat-emerald"];`,
+		`w_2 -> w_4 [class="cat-emerald", style="dashed"];`,
+		`w_3 -> w_4 [class="cat-emerald", style="dashed"];`,
+		`k3 -> k4 [style="dashed", label="compound element"];`,
+	} {
+		if !strings.Contains(dot, want) {
+			t.Errorf("expected DOT to contain %q, got:\n%s", want, dot)
+		}
+	}
+}

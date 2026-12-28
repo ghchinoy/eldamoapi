@@ -122,9 +122,9 @@ func TestEmbeddedBundleInvariants(t *testing.T) {
 		t.Errorf("expected at least 7000 words with precursors, got %d", withPrecursors)
 	}
 
-	// 4. Derivation graph integrity: populated and free of self-loops.
-	if len(idx.DerivsSource) < 2000 {
-		t.Errorf("expected at least 2000 words with ancestor derivations, got %d", len(idx.DerivsSource))
+	// 4. Derivation & compound-element graph integrity: populated and free of self-loops.
+	if len(idx.DerivsSource) < 15000 {
+		t.Errorf("expected at least 15000 words with ancestor derivations/elements, got %d", len(idx.DerivsSource))
 	}
 	for id, ancestors := range idx.DerivsSource {
 		if slices.Contains(ancestors, id) {
@@ -211,6 +211,88 @@ func TestEmbeddedBundleGoldenQueries(t *testing.T) {
 	anchors := idx.GetRootAnchors("1286590257")
 	if len(anchors) == 0 {
 		t.Errorf("GetRootAnchors(\"1286590257\") returned 0 anchors")
+	}
+}
+
+// TestEmbeddedBundleRootAnchorsAndStructuredLineage verifies that structured
+// <element> and <ref><deriv> edges from eldamo-data.xml populate canonical root
+// anchors and multi-hop etymology graphs (eldamo-server-81d.4).
+func TestEmbeddedBundleRootAnchorsAndStructuredLineage(t *testing.T) {
+	_, idx := loadEmbeddedBundle(t)
+
+	assertAnchor := func(rootID, rootLabel, wantID, wantWord string) {
+		t.Helper()
+		anchors := idx.GetRootAnchors(rootID)
+		if len(anchors) == 0 {
+			t.Fatalf("GetRootAnchors(%s %s) returned 0 anchors", rootLabel, rootID)
+		}
+		for _, a := range anchors {
+			if a.ID == wantID {
+				return
+			}
+		}
+		t.Errorf("GetRootAnchors(%s %s) returned %d anchors but missed expected %s (%s)",
+			rootLabel, rootID, len(anchors), wantWord, wantID)
+	}
+
+	// Major roots tested in the 2026-12-28 Opencode review.
+	assertAnchor("721831795", "√MBAR", "3798316169", "Eldamar")
+	assertAnchor("1642382925", "√PEL", "2700594319", "Pelennor")
+	assertAnchor("1642382925", "√PEL", "363270689", "Pelargir")
+	assertAnchor("2828293081", "ᴹ√KEM", "1938325883", "Kementári")
+	assertAnchor("2828293081", "ᴹ√KEM", "1006418195", "Cemendur")
+	assertAnchor("1501200451", "√KIR", "197607911", "Círdan")
+	assertAnchor("1501200451", "√KIR", "1230401935", "Ciryatan")
+
+	// √RED has structured descendants (even though it has no attested proper names).
+	if descs := idx.GetDerivations("3812309983", "descendants"); len(descs) == 0 {
+		t.Errorf("GetDerivations(√RED 3812309983, descendants) returned 0 entries")
+	}
+
+	// Nested <ref><deriv> ancestors for peler (via nested mp. PEL(ES) -> p. PEL) and carrëa.
+	pelerAnc := idx.GetDerivations("2790153967", "ancestors")
+	foundPEL := false
+	for _, a := range pelerAnc {
+		if a.ID == "1642382925" {
+			foundPEL = true
+			break
+		}
+	}
+	if !foundPEL {
+		t.Errorf("GetDerivations(peler 2790153967, ancestors) did not include √PEL (1642382925); got %d ancestors", len(pelerAnc))
+	}
+
+	carreaAnc := idx.GetDerivations("3002688151", "ancestors")
+	if len(carreaAnc) == 0 {
+		t.Errorf("GetDerivations(carrëa 3002688151, ancestors) returned 0 entries")
+	}
+
+	// Multi-seed etymology graph over previously-unlinked entries must produce
+	// both diachronic and compound-element edges.
+	seeds := []string{
+		"1006418195", // Q. Cemendur
+		"162356279",  // NQ. cemendur
+		"491409011",  // Q. aranië
+		"948571127",  // NQ. hyerundurië
+		"2790153967", // MQ. peler
+		"3002688151", // Q. carrëa
+		"4002467419", // Q. larmo
+	}
+	graph := idx.BuildEtymologyGraph(seeds, "ancestors", 2, 60)
+	if len(graph.Edges) < 10 {
+		t.Errorf("expected rich ancestor edges across 7 seeds, got only %d edges (%d nodes)", len(graph.Edges), len(graph.Nodes))
+	}
+	var hasDiachronic, hasElement bool
+	for _, e := range graph.Edges {
+		switch e.Kind {
+		case "diachronic":
+			hasDiachronic = true
+		case "element":
+			hasElement = true
+		}
+	}
+	if !hasDiachronic || !hasElement {
+		t.Errorf("expected both diachronic and element edge kinds, got diachronic=%v element=%v", hasDiachronic, hasElement)
 	}
 }
 

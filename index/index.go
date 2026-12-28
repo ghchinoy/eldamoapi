@@ -35,6 +35,9 @@ type FlatWord struct {
 	NotesCleaned string   `json:"notes_cleaned,omitempty"`
 	Refs         []string `json:"refs,omitempty"`
 	Derivs       []string `json:"derivs,omitempty"`
+	DerivIDs     []string `json:"deriv_ids,omitempty"`
+	Elements     []string `json:"elements,omitempty"`
+	ElementIDs   []string `json:"element_ids,omitempty"`
 	Precursors   []string `json:"precursors,omitempty"`
 }
 
@@ -130,8 +133,9 @@ type Index struct {
 	Words        map[string]*FlatWord // Fast lookup by word ID
 	Trie         *TrieNode            // Prefix lookup for spellings
 	InvertedMap  map[string][]string  // Keyword -> List of Word IDs
-	DerivsSource map[string][]string  // Ancestor mapping: WordID -> List of source root IDs
-	DerivsTarget map[string][]string  // Descendant mapping: WordID -> List of derived word IDs
+	DerivsSource map[string][]string  // Ancestor mapping: WordID -> List of source root/element IDs
+	DerivsTarget map[string][]string  // Descendant mapping: WordID -> List of derived/compound word IDs
+	edgeKinds    map[[2]string]string // (ancestorID, childID) -> "diachronic" | "element"
 
 	searchMeta  map[string]wordSearchMeta
 	languages   map[string]bool
@@ -236,6 +240,7 @@ func NewIndex(jsonData []byte) (*Index, error) {
 		InvertedMap:  make(map[string][]string),
 		DerivsSource: make(map[string][]string),
 		DerivsTarget: make(map[string][]string),
+		edgeKinds:    make(map[[2]string]string),
 		searchMeta:   make(map[string]wordSearchMeta),
 		languages:    make(map[string]bool),
 		speeches:     make(map[string]bool),
@@ -322,32 +327,60 @@ func NewIndex(jsonData []byte) (*Index, error) {
 	idx.speechList = sortedKeys(idx.speeches)
 	idx.catList = sortedKeys(idx.categories)
 
-	// 4. Second pass: populate derivation maps now that all word IDs and forms are known.
-	// In Eldamo's schema, word.Derivs lists ancestor forms (what word derives FROM),
-	// while word.Refs mostly holds textual citations (though synthetic/legacy datasets
-	// may place numeric ancestor page IDs in Refs).
-	addAncestorEdge := func(childID, ancestorID string) {
+	// 4. Second pass: populate derivation & compound-element maps now that all
+	// word IDs and forms are known. Pre-resolved DerivIDs and ElementIDs from
+	// cmd/eldamo-build-bundle take priority (preserving exact XML language and
+	// <ref source="..."> foreign-key links); legacy datasets without DerivIDs
+	// fall back to heuristic form resolution via resolveAncestorID.
+	addAncestorEdge := func(childID, ancestorID, kind string) {
 		if childID == "" || ancestorID == "" || childID == ancestorID {
+			return
+		}
+		if _, ok := idx.Words[ancestorID]; !ok {
 			return
 		}
 		idx.DerivsSource[childID] = appendUnique(idx.DerivsSource[childID], ancestorID)
 		idx.DerivsTarget[ancestorID] = appendUnique(idx.DerivsTarget[ancestorID], childID)
+		key := [2]string{ancestorID, childID}
+		// Preserve "diachronic" when both a direct derivation and compound-element
+		// link exist between the same pair.
+		if existing := idx.edgeKinds[key]; existing == "" || kind == "diachronic" {
+			idx.edgeKinds[key] = kind
+		}
 	}
 
 	for _, w := range orderedWords {
 		for _, refID := range w.Refs {
 			if _, ok := idx.Words[refID]; ok {
-				addAncestorEdge(w.ID, refID)
+				addAncestorEdge(w.ID, refID, "diachronic")
 			}
 		}
-		for _, deriv := range w.Derivs {
-			if ancID := resolveAncestorID(w, deriv, idx.Words, byWord, byWordLower); ancID != "" {
-				addAncestorEdge(w.ID, ancID)
+		if len(w.DerivIDs) > 0 {
+			for _, ancID := range w.DerivIDs {
+				addAncestorEdge(w.ID, ancID, "diachronic")
 			}
+		} else {
+			for _, deriv := range w.Derivs {
+				if ancID := resolveAncestorID(w, deriv, idx.Words, byWord, byWordLower); ancID != "" {
+					addAncestorEdge(w.ID, ancID, "diachronic")
+				}
+			}
+		}
+		for _, elemID := range w.ElementIDs {
+			addAncestorEdge(w.ID, elemID, "element")
 		}
 	}
 
 	return idx, nil
+}
+
+// EdgeKind returns the relationship kind ("diachronic" or "element") for a
+// directed ancestor -> descendant edge, defaulting to "diachronic".
+func (idx *Index) EdgeKind(ancestorID, childID string) string {
+	if k := idx.edgeKinds[[2]string{ancestorID, childID}]; k != "" {
+		return k
+	}
+	return "diachronic"
 }
 
 func appendUnique(slice []string, val string) []string {
@@ -758,10 +791,12 @@ func (idx *Index) GetDerivations(id string, direction string) []*FlatWord {
 	return results
 }
 
-// GetRootAnchors recursively retrieves all descendants of a word/root and filters them for proper names or place names
+// GetRootAnchors recursively retrieves all descendants (both diachronic
+// derivations and compound elements) of a word/root and filters them for
+// proper names or place names, ordered by era tier then alphabetically.
 func (idx *Index) GetRootAnchors(id string) []*FlatWord {
 	var results []*FlatWord
-	seen := make(map[string]bool)
+	seen := map[string]bool{id: true}
 
 	var traverse func(currID string)
 	traverse = func(currID string) {
@@ -782,6 +817,16 @@ func (idx *Index) GetRootAnchors(id string) []*FlatWord {
 	}
 
 	traverse(id)
+	sort.Slice(results, func(i, j int) bool {
+		ei, ej := languageEraScore(results[i].Language), languageEraScore(results[j].Language)
+		if ei != ej {
+			return ei > ej
+		}
+		if results[i].Word != results[j].Word {
+			return results[i].Word < results[j].Word
+		}
+		return results[i].ID < results[j].ID
+	})
 	return results
 }
 

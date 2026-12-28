@@ -10,10 +10,11 @@ import (
 	"io"
 )
 
-// The go:generate directives automate regenerating both the raw JSONL and its gzipped version.
+// The go:generate directive automates regenerating eldamo.jsonl.gz and manifest.json
+// from Paul Strack's upstream eldamo-data.xml (preserving structured <element> and
+// <ref><deriv> edges as well as the Declarative Precursor Shield).
 //
-//go:generate go run ../../eldamo-group/eldamo-parse/xml-to-jsonl/main.go -xml ../../eldamo-group/eldamo/src/main/resources/eldarin/data/eldamo-data.xml -out eldamo.jsonl
-//go:generate gzip -n -f -k eldamo.jsonl
+//go:generate go run ../cmd/eldamo-build-bundle -xml ../../eldamo-app/data/eldamo-data.xml -gz eldamo.jsonl.gz -manifest manifest.json
 
 // EldamoJSONLGz contains the gzipped, preprocessed JSON Lines dataset embedded directly into the Go binary.
 // Embedding the compressed version (~4.5MB) instead of the raw JSONL (~24MB) keeps the Git footprint minimal,
