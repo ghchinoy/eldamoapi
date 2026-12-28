@@ -46,6 +46,30 @@ func TestEstimateCostUSD(t *testing.T) {
 			t.Errorf("EstimateCostUSD(zero tokens) = %v, want 0", got)
 		}
 	})
+
+	t.Run("gemini-helium bills thought tokens at output rate", func(t *testing.T) {
+		usage := &Usage{
+			Backend:          "vertex-gemini",
+			Model:            "gemini-helium",
+			PromptTokens:     1_000_000,
+			CompletionTokens: 500_000,
+			ThoughtTokens:    500_000,
+		}
+		pricing := knownPricing["gemini-helium"]
+		want := pricing.PromptPerMillionUSD + pricing.CompletionPerMillionUSD // 1.50 + 7.50 = 9.00
+		if got := EstimateCostUSD(usage); got != want {
+			t.Errorf("EstimateCostUSD(%+v) = %v, want %v", usage, got, want)
+		}
+	})
+
+	t.Run("gemini-3.5-flash-lite and gemini-4-hydrogen have non-zero pricing", func(t *testing.T) {
+		for _, model := range []string{"gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-helium"} {
+			got := EstimateCostUSD(&Usage{Model: model, PromptTokens: 1000, CompletionTokens: 1000})
+			if got <= 0 {
+				t.Errorf("EstimateCostUSD(%s) = %v, want > 0", model, got)
+			}
+		}
+	})
 }
 
 // ── TestUsageLogLine ──────────────────────────────────────────────────────────
@@ -100,25 +124,29 @@ func TestLogUsage_StructuredJSON(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	t.Cleanup(func() { slog.SetDefault(orig) })
 
-	LogUsage("translate", "alice", &Usage{
+	LogUsage("neologism", "alice", &Usage{
 		Backend:          "vertex-gemini",
-		Model:            "gemini-3.1-flash-lite",
+		Model:            "gemini-helium",
 		PromptTokens:     1000,
 		CompletionTokens: 200,
-		TotalTokens:      1200,
+		ThoughtTokens:    600,
+		TotalTokens:      1800,
 	}, 250*time.Millisecond, nil)
 
 	var entry map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
 		t.Fatalf("LogUsage output is not valid JSON (%q): %v", buf.String(), err)
 	}
-	if entry["event"] != "a2a_skill_completed" || entry["skill"] != "translate" || entry["sub"] != "alice" {
-		t.Errorf("LogUsage JSON identity fields = %v, want event=a2a_skill_completed skill=translate sub=alice", entry)
+	if entry["event"] != "a2a_skill_completed" || entry["skill"] != "neologism" || entry["sub"] != "alice" {
+		t.Errorf("LogUsage JSON identity fields = %v, want event=a2a_skill_completed skill=neologism sub=alice", entry)
 	}
-	if entry["backend"] != "vertex-gemini" || entry["ok"] != true || entry["duration_ms"] != float64(250) {
-		t.Errorf("LogUsage JSON metrics = %v, want backend=vertex-gemini ok=true duration_ms=250", entry)
+	if entry["backend"] != "vertex-gemini" || entry["model"] != "gemini-helium" || entry["ok"] != true || entry["duration_ms"] != float64(250) {
+		t.Errorf("LogUsage JSON metrics = %v, want backend=vertex-gemini model=gemini-helium ok=true duration_ms=250", entry)
 	}
-	if entry["total_tokens"] != float64(1200) {
-		t.Errorf("LogUsage JSON total_tokens = %v, want 1200", entry["total_tokens"])
+	if entry["thought_tokens"] != float64(600) || entry["total_tokens"] != float64(1800) {
+		t.Errorf("LogUsage JSON token counts = %v, want thought_tokens=600 total_tokens=1800", entry)
+	}
+	if cost, _ := entry["cost_usd"].(float64); cost <= 0 {
+		t.Errorf("LogUsage JSON cost_usd = %v, want > 0", entry["cost_usd"])
 	}
 }

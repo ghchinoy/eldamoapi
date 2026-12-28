@@ -113,11 +113,65 @@ var _ skills.LLMClient = (*vertexLLMClient)(nil)
 // Gemini calls from local llama.cpp/MLX inference.
 const vertexBackendID = "vertex-gemini"
 
+// supportsThinkingLevel reports whether model is a Gemini 4 / Helium-family
+// model that defaults to unconstrained reasoning unless ThinkingConfig is set.
+func supportsThinkingLevel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "gemini-4") ||
+		strings.Contains(m, "helium") ||
+		strings.Contains(m, "hydrogen") ||
+		strings.Contains(m, "neon")
+}
+
+func parseThinkingLevel(raw string) (genai.ThinkingLevel, bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "MINIMAL":
+		return genai.ThinkingLevelMinimal, true
+	case "LOW":
+		return genai.ThinkingLevelLow, true
+	case "MEDIUM":
+		return genai.ThinkingLevelMedium, true
+	case "HIGH":
+		return genai.ThinkingLevelHigh, true
+	case "XHIGH":
+		return genai.ThinkingLevelXhigh, true
+	default:
+		return "", false
+	}
+}
+
+// resolveThinkingLevel picks the genai.ThinkingLevel for a Vertex AI call:
+//  1. Explicit GEMINI_THINKING_LEVEL env override ("NONE"/"UNSPECIFIED" disables;
+//     "MINIMAL"/"LOW"/"MEDIUM"/"HIGH" forces that level on any model).
+//  2. Per-skill context hint (skills.ThinkingLevelFromContext: MINIMAL for
+//     translate, LOW for neologism) for Gemini 4 / Helium models.
+func resolveThinkingLevel(ctx context.Context, model string) (genai.ThinkingLevel, bool) {
+	if envOverride := strings.TrimSpace(os.Getenv("GEMINI_THINKING_LEVEL")); envOverride != "" {
+		upper := strings.ToUpper(envOverride)
+		if upper == "NONE" || upper == "UNSPECIFIED" || upper == "DEFAULT" {
+			return "", false
+		}
+		return parseThinkingLevel(upper)
+	}
+	if !supportsThinkingLevel(model) {
+		return "", false
+	}
+	if hint := skills.ThinkingLevelFromContext(ctx); hint != "" {
+		return parseThinkingLevel(hint)
+	}
+	return genai.ThinkingLevelMinimal, true
+}
+
 func (v *vertexLLMClient) GenerateContentStream(ctx context.Context, model, systemInstruction, prompt string) iter.Seq2[skills.GenChunk, error] {
 	config := &genai.GenerateContentConfig{
 		SystemInstruction: &genai.Content{
 			Parts: []*genai.Part{{Text: systemInstruction}},
 		},
+	}
+	if level, ok := resolveThinkingLevel(ctx, model); ok {
+		config.ThinkingConfig = &genai.ThinkingConfig{
+			ThinkingLevel: level,
+		}
 	}
 	return func(yield func(skills.GenChunk, error) bool) {
 		var usage *skills.Usage
@@ -132,6 +186,7 @@ func (v *vertexLLMClient) GenerateContentStream(ctx context.Context, model, syst
 					Model:            model,
 					PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
 					CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
+					ThoughtTokens:    int(resp.UsageMetadata.ThoughtsTokenCount),
 					TotalTokens:      int(resp.UsageMetadata.TotalTokenCount),
 				}
 			}
@@ -155,7 +210,7 @@ func translateModelName() string {
 	if m := os.Getenv("GEMINI_TRANSLATE_MODEL"); m != "" {
 		return m
 	}
-	return "gemini-3.1-flash-lite"
+	return "gemini-helium"
 }
 
 // buildDeps constructs the skills.Deps for the current process configuration.

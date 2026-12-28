@@ -239,8 +239,9 @@ func RunTranslate(ctx context.Context, execCtx *a2asrv.ExecutorContext, deps *De
 			return yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, chunk), nil)
 		}
 
+		llmCtx := WithThinkingLevel(ctx, "MINIMAL")
 		for chunk, streamErr := range deps.LLM.GenerateContentStream(
-			ctx, deps.ModelName, deps.TranslateMD, userPrompt) {
+			llmCtx, deps.ModelName, deps.TranslateMD, userPrompt) {
 			if streamErr != nil {
 				LogUsage("translate", execCtx.User.Name, usage, time.Since(start), streamErr)
 				log.Printf("[Skill:translate] stream error: %v", streamErr)

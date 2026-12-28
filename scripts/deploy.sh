@@ -156,6 +156,10 @@ if [ -n "${GEMINI_TRANSLATE_MODEL:-}" ]; then
     ENV_VARS="$ENV_VARS,GEMINI_TRANSLATE_MODEL=$GEMINI_TRANSLATE_MODEL"
     echo "-> Configured Gemini translate model: $GEMINI_TRANSLATE_MODEL"
 fi
+if [ -n "${GEMINI_THINKING_LEVEL:-}" ]; then
+    ENV_VARS="$ENV_VARS,GEMINI_THINKING_LEVEL=$GEMINI_THINKING_LEVEL"
+    echo "-> Configured Gemini thinking level override: $GEMINI_THINKING_LEVEL"
+fi
 
 echo "Deploying with environment variables: FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID, FIREBASE_DATABASE=$FIREBASE_DATABASE"
 echo "Deploying..."

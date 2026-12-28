@@ -25,6 +25,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/ghchinoy/eldamoapi/internal/skills"
 	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/genai"
 )
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
@@ -410,6 +411,75 @@ func TestTranslateEnabled(t *testing.T) {
 		t.Setenv("GEMINI_TRANSLATE_MODEL", model)
 		if !translateEnabled() {
 			t.Errorf("translateEnabled with GEMINI_TRANSLATE_MODEL=%q = false, want true", model)
+		}
+	})
+}
+
+func TestTranslateModelName(t *testing.T) {
+	t.Run("defaults to gemini-helium when unset", func(t *testing.T) {
+		t.Setenv("GEMINI_TRANSLATE_MODEL", "")
+		if got := translateModelName(); got != "gemini-helium" {
+			t.Errorf("translateModelName() = %q, want %q", got, "gemini-helium")
+		}
+	})
+	t.Run("honors GEMINI_TRANSLATE_MODEL override", func(t *testing.T) {
+		t.Setenv("GEMINI_TRANSLATE_MODEL", "gemini-4-hydrogen")
+		if got := translateModelName(); got != "gemini-4-hydrogen" {
+			t.Errorf("translateModelName() = %q, want %q", got, "gemini-4-hydrogen")
+		}
+	})
+}
+
+func TestResolveThinkingLevel(t *testing.T) {
+	t.Run("uses per-skill context hint on gemini-helium", func(t *testing.T) {
+		t.Setenv("GEMINI_THINKING_LEVEL", "")
+		ctxLow := skills.WithThinkingLevel(context.Background(), "LOW")
+		level, ok := resolveThinkingLevel(ctxLow, "gemini-helium")
+		if !ok || level != genai.ThinkingLevelLow {
+			t.Errorf("resolveThinkingLevel(LOW, gemini-helium) = (%q, %v), want (%q, true)", level, ok, genai.ThinkingLevelLow)
+		}
+
+		ctxMin := skills.WithThinkingLevel(context.Background(), "MINIMAL")
+		level, ok = resolveThinkingLevel(ctxMin, "gemini-4-hydrogen")
+		if !ok || level != genai.ThinkingLevelMinimal {
+			t.Errorf("resolveThinkingLevel(MINIMAL, gemini-4-hydrogen) = (%q, %v), want (%q, true)", level, ok, genai.ThinkingLevelMinimal)
+		}
+	})
+
+	t.Run("defaults to MINIMAL on gemini-helium when no hint set", func(t *testing.T) {
+		t.Setenv("GEMINI_THINKING_LEVEL", "")
+		level, ok := resolveThinkingLevel(context.Background(), "gemini-helium")
+		if !ok || level != genai.ThinkingLevelMinimal {
+			t.Errorf("resolveThinkingLevel(empty, gemini-helium) = (%q, %v), want (%q, true)", level, ok, genai.ThinkingLevelMinimal)
+		}
+	})
+
+	t.Run("omits ThinkingConfig on 3.x Flash-Lite by default", func(t *testing.T) {
+		t.Setenv("GEMINI_THINKING_LEVEL", "")
+		ctxLow := skills.WithThinkingLevel(context.Background(), "LOW")
+		for _, m := range []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"} {
+			if level, ok := resolveThinkingLevel(ctxLow, m); ok {
+				t.Errorf("resolveThinkingLevel(LOW, %s) = (%q, true), want (_, false)", m, level)
+			}
+		}
+	})
+
+	t.Run("GEMINI_THINKING_LEVEL overrides per-skill hint", func(t *testing.T) {
+		t.Setenv("GEMINI_THINKING_LEVEL", "HIGH")
+		ctxMin := skills.WithThinkingLevel(context.Background(), "MINIMAL")
+		level, ok := resolveThinkingLevel(ctxMin, "gemini-helium")
+		if !ok || level != genai.ThinkingLevelHigh {
+			t.Errorf("resolveThinkingLevel(override=HIGH) = (%q, %v), want (%q, true)", level, ok, genai.ThinkingLevelHigh)
+		}
+	})
+
+	t.Run("GEMINI_THINKING_LEVEL=NONE disables ThinkingConfig", func(t *testing.T) {
+		for _, val := range []string{"NONE", "UNSPECIFIED", "DEFAULT"} {
+			t.Setenv("GEMINI_THINKING_LEVEL", val)
+			ctxLow := skills.WithThinkingLevel(context.Background(), "LOW")
+			if level, ok := resolveThinkingLevel(ctxLow, "gemini-helium"); ok {
+				t.Errorf("resolveThinkingLevel(override=%s) = (%q, true), want (_, false)", val, level)
+			}
 		}
 	})
 }

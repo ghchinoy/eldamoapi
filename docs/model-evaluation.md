@@ -83,7 +83,10 @@ Fill in with what's actually available on the test machine. Example
 
 | Label | Backend | Runtime | Format | Path | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `gemini-flash-lite` | Vertex AI | cloud | — | `GEMINI_TRANSLATE_MODEL=gemini-3.1-flash-lite` | Baseline / current production |
+| `gemini-flash-lite` | Vertex AI | cloud | — | `GEMINI_TRANSLATE_MODEL=gemini-3.1-flash-lite` | Legacy baseline (deprecating 3.x) |
+| `gemini-3.5-flash-lite` | Vertex AI | cloud | — | `GEMINI_TRANSLATE_MODEL=gemini-3.5-flash-lite` | Fast 3.5 Lite ($0.54 in / $4.50 out per 1M) |
+| `gemini-4-hydrogen` | Vertex AI | cloud | — | `GEMINI_TRANSLATE_MODEL=gemini-4-hydrogen` | Gemini 4 fast tier ($1.50 in / $7.50 out per 1M; requires `ThinkingConfig`) |
+| `gemini-helium` | Vertex AI | cloud | — | `GEMINI_TRANSLATE_MODEL=gemini-helium` | Preferred fast Gemini 4 tier ($1.50 in / $7.50 out per 1M; requires `ThinkingConfig`) |
 | `stock-e2b-gguf` | llama.cpp | local | GGUF | `~/projects/gemma/gemma-4-E2B-it-Q4_K_M.gguf` | Stock Gemma 4, smallest |
 | `stock-e4b-gguf` | llama.cpp | local | GGUF | `~/projects/gemma/gemma-4-E4B-it-Q4_K_M.gguf` | Stock Gemma 4 |
 | `tuned-gguf-q4km` | llama.cpp | local | GGUF | `~/projects/eldamo-tune/models/eldamo-gemma-q4_k_m.gguf` | Fine-tuned, most compressed |
@@ -107,6 +110,40 @@ mlx_lm.server; note it explicitly since it drastically affects latency (see
 - Did it follow the skill's required output format (e.g. `PracticalDelim`/`PoeticDelim` section headers for neologism)?
 - Linguistic correctness (as far as assessable) — did it use/acknowledge the lexicon context provided in the prompt?
 - Any hallucination, refusal, or off-task chatter?
+
+---
+
+## 2026-12-28 Hosted Gemini Shoot-Out (`eldamo-server-0zg`)
+
+Evaluated on Vertex AI (`location=global`, `google.golang.org/genai v1.85.0`) against the fixed prompt set (`t1`, `t2`, `t3`, `n1`, `n2`; note `n3` `"invent: blockchain in quenya"` routed to `name-generate` due to keyword-prefix routing — tracked separately).
+
+### Part 1 — Default Unconstrained Thinking (Current `a2a.go` Behavior, 5 prompts)
+
+| Model | Avg Latency | Translate Range | Neologism Range | Avg Output Tokens | Avg Thinking Tokens | 5-Call Est. Cost |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gemini-3.1-flash-lite` *(prod baseline)* | 2,740 ms | 1.6–2.8 s | 3.5–3.9 s | 574 | 0 | $0.00215 |
+| `gemini-3.5-flash-lite` | 3,626 ms | 1.8–2.2 s | 4.5–7.5 s | 775 | 0 | $0.02285 |
+| `gemini-4-hydrogen` *(unspecified thinking)* | **55,080 ms** | 8.6–13.1 s | **82.2–162.3 s** | 1,198 | **6,904** *(up to 22,499)* | **$0.31883** |
+| `gemini-helium` *(unspecified thinking)* | **52,338 ms** | 10.7–15.3 s | **83.4–139.7 s** | 1,673 | **7,523** *(up to 20,767)* | **$0.35987** |
+
+> **Key Finding 1:** Deploying `gemini-4-hydrogen` or `gemini-helium` **without** setting `genai.ThinkingConfig` is unacceptable for interactive A2A — unconstrained reasoning burns 8K–22K thought tokens on `neologism`, pushing single calls to 82–162 s and ~$0.19/call.
+
+### Part 2 — Controlled `ThinkingLevel` (`MINIMAL` vs `LOW`, 4 prompts: `t1`, `t2`, `n1`, `n2`)
+
+| Configuration | Avg Latency | Translate (`t1`/`t2`) | Neologism (`n1`/`n2`) | Avg Output | Avg Thinking | 4-Call Est. Cost | 2-Path Delimiters | Quality Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| `gemini-3.1-flash-lite` *(default)* | 2,470 ms | 1.3 s / 1.7 s | 3.3 s / 3.6 s | 554 | 0 | $0.00173 | 2/2 | Solid baseline; deprecating 3.x family |
+| `gemini-3.5-flash-lite` *(default)* | **2,765 ms** | **0.9 s / 2.0 s** | **3.5 s / 4.6 s** | 581 | 0 | **$0.01502** | 2/2 | Fastest & cheapest modern option; minor LaTeX leak (`$\rightarrow$`) and unsmoothed `Curuind` hiatus |
+| `gemini-4-hydrogen` (`MINIMAL`) | 4,921 ms | 1.8 s / 3.2 s | 6.1 s / 8.6 s | 542 | 0 | $0.02896 | 2/2 | Strong Sindarin mutations (`i Lynd Vith`), clean roots, zero thinking overhead |
+| `gemini-4-hydrogen` (`LOW`) | 9,098 ms | 4.0 s / 3.5 s | 11.6 s / 17.3 s | 627 | 793 | $0.05529 | 2/2 | Good grammar breakdown, slower than `helium (LOW)` |
+| `gemini-helium` (`MINIMAL`) | 5,659 ms | 1.9 s / 2.5 s | 6.7 s / 11.6 s | 890 | 0 | $0.03940 | 2/2 | Richer Tolkien grounding (`él`/`elen` poetic distinction, warns on `gûl` sorcery connotations); slightly verbose |
+| **`gemini-helium` (`LOW`)** | 7,415 ms | 2.1 s / 3.2 s | 10.6 s / 13.8 s | 706 | 579 | $0.05125 | 2/2 | **Best linguistic quality:** tighter output than `MINIMAL`, authentic Sindarin glide phonology (`curu + ind → Curwind`), exact diachronic chains (`√EL → *ēlē → él`), Tier 1 classification, zero formatting glitches |
+
+### Engineering Takeaways & Decision Record (2026-12-28)
+- **Decision:** Cut over production A2A LLM skills (`translate`, `neologism`) from deprecating `gemini-3.1-flash-lite` to **`gemini-helium`** (`GEMINI_LOCATION=global`) with per-skill `ThinkingConfig` defaults (**`MINIMAL`** for `translate` ~2 s, **`LOW`** for `neologism` ~11–13 s), overridable via `GEMINI_THINKING_LEVEL`.
+- **Billing & telemetry parity:** Wired `resp.UsageMetadata.ThoughtsTokenCount` into `skills.Usage.ThoughtTokens` so `EstimateCostUSD` bills response + reasoning tokens at the output rate and `a2a_skill_completed` logs `thought_tokens` for future regression monitoring.
+- **Pricing table:** Added `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, and `gemini-helium` to `internal/skills/usage.go:knownPricing` and fixed stale `GEMINI_MODEL=gemini-2.5-flash` in `.env.example`.
+- **Repeatable re-evaluation:** Re-run this fixed prompt set whenever a new Gemini or Gemma release ships, compare latency, `thought_tokens`, 2-path delimiter compliance, and Sindarin/Quenya phonology against the `2026-12-28` baseline above, and append a dated section here (long-term automation tracked in `eldamo-server-u9b`).
 
 ---
 

@@ -226,8 +226,9 @@ func RunNeologism(ctx context.Context, execCtx *a2asrv.ExecutorContext, deps *De
 		var full strings.Builder
 		var usage *Usage
 		start := time.Now()
+		llmCtx := WithThinkingLevel(ctx, "LOW")
 		for chunk, streamErr := range deps.LLM.GenerateContentStream(
-			ctx, deps.ModelName, deps.NeologismMD, userPrompt) {
+			llmCtx, deps.ModelName, deps.NeologismMD, userPrompt) {
 			if streamErr != nil {
 				LogUsage("neologism", execCtx.User.Name, usage, time.Since(start), streamErr)
 				failMsg := a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx,

@@ -32,12 +32,17 @@ type ModelPricing struct {
 // (eldamo-server-3k0, Phase 5) is priced in.
 var knownPricing = map[string]ModelPricing{
 	"gemini-3.1-flash-lite": {PromptPerMillionUSD: 0.10, CompletionPerMillionUSD: 0.40},
+	"gemini-3.5-flash-lite": {PromptPerMillionUSD: 0.54, CompletionPerMillionUSD: 4.50},
+	"gemini-4-hydrogen":     {PromptPerMillionUSD: 1.50, CompletionPerMillionUSD: 7.50},
+	"gemini-helium":         {PromptPerMillionUSD: 1.50, CompletionPerMillionUSD: 7.50},
 }
 
 // EstimateCostUSD returns the estimated USD cost of usage based on
-// knownPricing, keyed by usage.Model. Returns 0 for a nil usage or for any
-// model not present in knownPricing — the expected/correct result for
-// local backends (llama.cpp, mlx), which have no per-token USD cost.
+// knownPricing, keyed by usage.Model. Vertex AI bills both response
+// (CompletionTokens) and reasoning (ThoughtTokens) at the output token rate.
+// Returns 0 for a nil usage or for any model not present in knownPricing — the
+// expected/correct result for local backends (llama.cpp, mlx), which have no
+// per-token USD cost.
 func EstimateCostUSD(usage *Usage) float64 {
 	if usage == nil {
 		return 0
@@ -47,7 +52,8 @@ func EstimateCostUSD(usage *Usage) float64 {
 		return 0
 	}
 	promptCost := float64(usage.PromptTokens) / 1_000_000 * pricing.PromptPerMillionUSD
-	completionCost := float64(usage.CompletionTokens) / 1_000_000 * pricing.CompletionPerMillionUSD
+	outputTokens := usage.CompletionTokens + usage.ThoughtTokens
+	completionCost := float64(outputTokens) / 1_000_000 * pricing.CompletionPerMillionUSD
 	return promptCost + completionCost
 }
 
@@ -100,7 +106,7 @@ func LogUsage(skill, user string, usage *Usage, latency time.Duration, callErr e
 	}
 
 	backend, model := "unknown", ""
-	var promptTokens, completionTokens, totalTokens int
+	var promptTokens, completionTokens, thoughtTokens, totalTokens int
 	var cost float64
 	if usage != nil {
 		if usage.Backend != "" {
@@ -109,6 +115,7 @@ func LogUsage(skill, user string, usage *Usage, latency time.Duration, callErr e
 		model = usage.Model
 		promptTokens = usage.PromptTokens
 		completionTokens = usage.CompletionTokens
+		thoughtTokens = usage.ThoughtTokens
 		totalTokens = usage.TotalTokens
 		cost = EstimateCostUSD(usage)
 	}
@@ -123,6 +130,7 @@ func LogUsage(skill, user string, usage *Usage, latency time.Duration, callErr e
 		"model", model,
 		"prompt_tokens", promptTokens,
 		"completion_tokens", completionTokens,
+		"thought_tokens", thoughtTokens,
 		"total_tokens", totalTokens,
 		"duration_ms", latency.Milliseconds(),
 		"cost_usd", cost,

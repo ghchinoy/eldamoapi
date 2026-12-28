@@ -70,7 +70,25 @@ type Usage struct {
 
 	PromptTokens     int
 	CompletionTokens int
+	ThoughtTokens    int
 	TotalTokens      int
+}
+
+type thinkingLevelKey struct{}
+
+// WithThinkingLevel attaches a per-skill reasoning level hint (e.g. "MINIMAL"
+// for translate, "LOW" for neologism) to ctx for thinking-capable LLM adapters.
+func WithThinkingLevel(ctx context.Context, level string) context.Context {
+	return context.WithValue(ctx, thinkingLevelKey{}, level)
+}
+
+// ThinkingLevelFromContext extracts any per-skill thinking level hint from ctx.
+func ThinkingLevelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(thinkingLevelKey{}).(string)
+	return v
 }
 
 // ── Deps ──────────────────────────────────────────────────────────────────────
@@ -89,7 +107,7 @@ type Deps struct {
 	LLM LLMClient
 
 	// ModelName is the model identifier to pass to LLM.GenerateContentStream
-	// (e.g. "gemini-3.1-flash-lite", or a local GGUF/MLX model name).
+	// (e.g. "gemini-helium", or a local GGUF/MLX model name).
 	ModelName string
 
 	// TranslateMD is the embedded tolkien-translation/SKILL.md content,
