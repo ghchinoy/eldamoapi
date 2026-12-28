@@ -1,0 +1,27 @@
+[
+  {
+    "id": "t1",
+    "skill": "translate",
+    "text": "translate to quenya: a star shines"
+  },
+  {
+    "id": "t2",
+    "skill": "translate",
+    "text": "translate to sindarin: the grey havens"
+  },
+  {
+    "id": "t3",
+    "skill": "translate",
+    "text": "translate farewell my friend to quenya"
+  },
+  {
+    "id": "n1",
+    "skill": "neologism",
+    "text": "neologism starlight quenya"
+  },
+  {
+    "id": "n2",
+    "skill": "neologism",
+    "text": "coin a word for artificial intelligence sindarin"
+  }
+]

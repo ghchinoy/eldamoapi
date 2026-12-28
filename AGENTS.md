@@ -133,6 +133,35 @@ They complement (do not duplicate) the deep docs in `docs/`
   lives in beads (e.g. the A2A epic `eldamo-server-l04`); reference bd IDs from
   docs rather than maintaining a separate status list.
 
+### Model Evaluation & Cutover Protocol
+When evaluating a new Gemini, Gemma, or local LLM (`llama.cpp` / `mlx_lm.server`)
+for the A2A `translate` and `neologism` skills:
+* **Run `cmd/eldamo-evaluate` against the canonical prompt suite** instead of
+  ad-hoc one-off curls. It exercises the real A2A JSON-RPC path, checks
+  `Practical Path` / `Poetic Path` artifact compliance, and correlates
+  `a2a_skill_completed` token/thought-token/cost logs:
+  ```bash
+  set -a; source .env; set +a
+  make eval-models EVAL_MATRIX="gemini-helium:AUTO,<candidate>:MINIMAL,<candidate>:LOW"
+  ```
+  Use `--out /tmp/eval.json` to inspect full Elvish outputs for qualitative
+  phonology review, or `--url <base> --token-env MITHLOND_ACCESS_TOKEN` to
+  spot-check a running local or Cloud Run instance.
+* **Always benchmark `ThinkingConfig` explicitly on reasoning-capable models.**
+  Gemini 4 / Helium-family models default to unconstrained reasoning (80–160 s
+  and 8K–22K thought tokens on `neologism`) unless `ThinkingLevel` is bounded.
+  Verify `supportsThinkingLevel` in `a2a.go` matches any new model family name
+  before cutting over.
+* **Update pricing and telemetry together.** Add approximate list rates to
+  `internal/skills/usage.go:knownPricing` (remember Vertex AI bills
+  `CompletionTokens + ThoughtTokens` at the output rate) and verify
+  `a2a_skill_completed` logs non-zero `cost_usd` and accurate `thought_tokens`.
+* **Record the baseline and Decision Record in `docs/model-evaluation.md`.**
+  Paste the summary table emitted by `eldamo-evaluate`, note linguistic quality
+  deltas (Sindarin mutations, Quenya phonotactics, `Practical`/`Poetic` split),
+  and document the chosen default + rollback knob (`GEMINI_TRANSLATE_MODEL` /
+  `GEMINI_THINKING_LEVEL`).
+
 
 <!-- headroom:rtk-instructions -->
 # RTK (Rust Token Killer) - Token-Optimized Commands

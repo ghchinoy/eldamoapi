@@ -45,16 +45,45 @@ Fields:
 | `model` | Model identifier passed to the backend |
 | `prompt_tokens` / `completion_tokens` / `total_tokens` | From the backend's `usage` response field |
 | `latency` | Wall-clock stream duration |
-| `cost_usd` | Estimated USD from `skills.EstimateCostUSD` — `0` for local backends; computed from a $/1M-token table for known hosted models (currently `gemini-3.1-flash-lite`; extend in `internal/skills/usage.go:knownPricing` as new hosted models are added) |
+| `cost_usd` | Estimated USD from `skills.EstimateCostUSD` — `0` for local backends; computed from a $/1M-token table in `internal/skills/usage.go:knownPricing` (billing `completion_tokens + thought_tokens` at the output rate) |
+| `thought_tokens` | Reasoning tokens reported by `ThoughtsTokenCount` on thinking-capable models |
 | `err=` | Present on `status=error` only — the backend error message |
 
-To populate the results table below, run the fixed prompt set against each
-model and capture the usage lines:
+## Running Automated Evaluations (`cmd/eldamo-evaluate`)
+
+Use the standalone `cmd/eldamo-evaluate` CLI (epic `eldamo-server-u9b`) to run
+the canonical fixed prompt set (`cmd/eldamo-evaluate/prompts.json`) and emit
+Markdown summary and detail tables ready to paste into this document:
 
 ```bash
-# Point your server at a backend, then run prompts and grep the usage lines:
-grep '\[Usage\]' /path/to/server.log
+# 1. Self-contained local Vertex AI matrix shoot-out (spawns ephemeral AUTH_BYPASS servers):
+set -a; source .env; set +a
+make eval-models EVAL_MATRIX="gemini-3.5-flash-lite,gemini-4-hydrogen:MINIMAL,gemini-helium:AUTO"
+
+# Or invoke directly with JSON transcript export for qualitative phonology review:
+go run ./cmd/eldamo-evaluate \
+  --matrix "gemini-helium:AUTO,gemini-helium:LOW" \
+  --out /tmp/eval.json
+
+# 2. Evaluate a running local server (llama.cpp / mlx_lm.server) or live Cloud Run:
+go run ./cmd/eldamo-evaluate \
+  --url http://127.0.0.1:8099 \
+  --label tuned-mlx \
+  --server-log /tmp/eldamo-server.log
+
+# 3. Spot-check live Cloud Run with a minted JWT:
+export MITHLOND_ACCESS_TOKEN=$(go run ./cmd/eldamo-admin token test-uid --raw)
+go run ./cmd/eldamo-evaluate \
+  --url https://candir.mithlond.com \
+  --token-env MITHLOND_ACCESS_TOKEN \
+  --label live-helium
 ```
+
+Matrix entries accept `model[:thinking_level]`, where `:AUTO` (or omitting the
+level) exercises the server's built-in per-skill `ThinkingConfig` defaults
+(`MINIMAL` for `translate`, `LOW` for `neologism` on Helium/Hydrogen models),
+while `:MINIMAL`, `:LOW`, `:MEDIUM`, `:HIGH`, or `:NONE` overrides
+`GEMINI_THINKING_LEVEL` for that cell.
 
 ---
 
@@ -143,7 +172,7 @@ Evaluated on Vertex AI (`location=global`, `google.golang.org/genai v1.85.0`) ag
 - **Decision:** Cut over production A2A LLM skills (`translate`, `neologism`) from deprecating `gemini-3.1-flash-lite` to **`gemini-helium`** (`GEMINI_LOCATION=global`) with per-skill `ThinkingConfig` defaults (**`MINIMAL`** for `translate` ~2 s, **`LOW`** for `neologism` ~11–13 s), overridable via `GEMINI_THINKING_LEVEL`.
 - **Billing & telemetry parity:** Wired `resp.UsageMetadata.ThoughtsTokenCount` into `skills.Usage.ThoughtTokens` so `EstimateCostUSD` bills response + reasoning tokens at the output rate and `a2a_skill_completed` logs `thought_tokens` for future regression monitoring.
 - **Pricing table:** Added `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, and `gemini-helium` to `internal/skills/usage.go:knownPricing` and fixed stale `GEMINI_MODEL=gemini-2.5-flash` in `.env.example`.
-- **Repeatable re-evaluation:** Re-run this fixed prompt set whenever a new Gemini or Gemma release ships, compare latency, `thought_tokens`, 2-path delimiter compliance, and Sindarin/Quenya phonology against the `2026-12-28` baseline above, and append a dated section here (long-term automation tracked in `eldamo-server-u9b`).
+- **Repeatable re-evaluation:** Re-run `make eval-models` (`cmd/eldamo-evaluate`, `eldamo-server-u9b`) whenever a new Gemini or Gemma release ships, compare latency, `thought_tokens`, 2-path artifact compliance, and Sindarin/Quenya phonology against the `2026-12-28` baseline above, and append a dated section here.
 
 ---
 
@@ -170,7 +199,7 @@ benchmark, so treat as directional only.)_
 
 ## Next steps
 
-- [ ] Populate the model inventory table with the actual local files present on this machine.
-- [ ] Run the fixed prompt set against each `(model, backend)` pair; log results.
-- [x] Phase 2 (`eldamo-server-9zq`) done — `[Usage]` log lines emitted per call with backend/model/tokens/latency/cost. Grep server logs to fill in results table.
-- [ ] Once enough data exists, revisit `eldamo-server-3k0` (Phase 5, hosted Gemma) — is hosting worth it vs. local MLX/llama.cpp for this workload?
+- [x] Phase 2 (`eldamo-server-9zq`) done — `a2a_skill_completed` structured usage records emitted per call with backend/model/tokens/thought_tokens/latency/cost.
+- [x] Automated evaluation harness (`eldamo-server-u9b`) done — `cmd/eldamo-evaluate` + `make eval-models`.
+- [ ] Populate the local Gemma 4 model inventory and run `eldamo-evaluate --url` against local MLX/llama.cpp checkpoints.
+- [ ] Once enough local data exists, revisit `eldamo-server-3k0` (Phase 5, hosted Gemma) — is hosting worth it vs. local MLX/llama.cpp for this workload?

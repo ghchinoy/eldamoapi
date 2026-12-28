@@ -7,7 +7,7 @@ BIN_DIR=bin
 BINARY_PATH=$(BIN_DIR)/$(BINARY_NAME)
 ADMIN_PATH=$(BIN_DIR)/$(ADMIN_NAME)
 
-.PHONY: all build run test clean generate help
+.PHONY: all build run test clean generate eval-models help
 
 all: generate test build
 
@@ -54,6 +54,12 @@ generate:
 ## check-eldamo: Check whether a newer upstream pfstrack/eldamo release is available
 check-eldamo:
 	@./scripts/check-eldamo-upstream.sh
+
+## eval-models: Run a local A2A LLM model shoot-out and print Markdown tables for docs/model-evaluation.md
+## Override models via EVAL_MATRIX="gemini-3.5-flash-lite,gemini-helium:AUTO,gemini-helium:LOW"
+EVAL_MATRIX ?= gemini-3.5-flash-lite,gemini-4-hydrogen:MINIMAL,gemini-helium:AUTO
+eval-models:
+	@go run ./cmd/eldamo-evaluate --matrix "$(EVAL_MATRIX)"
 
 ## clean: Clean compiled binaries and local test artifacts
 clean:
