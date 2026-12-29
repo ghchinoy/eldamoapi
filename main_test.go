@@ -1659,3 +1659,121 @@ func TestAgentCardResource_UsesContextBaseURL(t *testing.T) {
 		t.Errorf("eldamo://agent-card did not derive base URL from request context: %s", w.Body.String())
 	}
 }
+
+func TestEnquireLexicon_IncludeNeoPaginationAndRegex(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	t.Run("include_neo surfaces both Q. Cemendur and NQ. cemendur", func(t *testing.T) {
+		_, strictOut, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:    "cemendur",
+			Language: "quenya",
+		})
+		if err != nil || strictOut == nil {
+			t.Fatalf("strict enquire_lexicon failed: %v", err)
+		}
+		for _, m := range strictOut.Matches {
+			if m.Language == "nq" {
+				t.Errorf("strict quenya returned nq entry %s", m.ID)
+			}
+		}
+
+		_, neoOut, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:      "cemendur",
+			Language:   "quenya",
+			IncludeNeo: true,
+		})
+		if err != nil || neoOut == nil {
+			t.Fatalf("include_neo enquire_lexicon failed: %v", err)
+		}
+		var sawQ, sawNQ bool
+		for _, m := range neoOut.Matches {
+			if m.ID == "1006418195" {
+				sawQ = true
+			}
+			if m.ID == "162356279" {
+				sawNQ = true
+			}
+		}
+		if !sawQ || !sawNQ {
+			t.Errorf("include_neo expected both Q. Cemendur and NQ. cemendur; sawQ=%v sawNQ=%v", sawQ, sawNQ)
+		}
+	})
+
+	t.Run("offset pagination advances cleanly past first page", func(t *testing.T) {
+		_, p1, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query: "star",
+			Limit: 5,
+		})
+		if err != nil || p1 == nil {
+			t.Fatalf("page 1 failed: %v", err)
+		}
+		if p1.Count != 5 || !p1.HasMore || p1.Offset != 0 {
+			t.Fatalf("page 1 metadata = total:%d count:%d offset:%d has_more:%v", p1.Total, p1.Count, p1.Offset, p1.HasMore)
+		}
+
+		_, p2, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:  "star",
+			Limit:  5,
+			Offset: 5,
+		})
+		if err != nil || p2 == nil {
+			t.Fatalf("page 2 failed: %v", err)
+		}
+		if p2.Count != 5 || p2.Offset != 5 || p2.Total != p1.Total {
+			t.Fatalf("page 2 metadata = total:%d count:%d offset:%d", p2.Total, p2.Count, p2.Offset)
+		}
+		if p2.Matches[0].ID == p1.Matches[0].ID {
+			t.Errorf("page 2 overlapped page 1 first ID %s", p1.Matches[0].ID)
+		}
+
+		negRes, _, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:  "star",
+			Offset: -1,
+		})
+		if err != nil || !negRes.IsError {
+			t.Errorf("expected IsError=true for negative offset, got res=%+v err=%v", negRes, err)
+		}
+	})
+
+	t.Run("regex notes search returns match_snippet and rejects invalid syntax", func(t *testing.T) {
+		_, out, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query:    `\[sr\]`,
+			SearchIn: "notes",
+			Regex:    true,
+			Limit:    5,
+		})
+		if err != nil || out == nil {
+			t.Fatalf("regex notes search failed: %v", err)
+		}
+		if out.Count == 0 || out.Matches[0].MatchSnippet == "" {
+			t.Errorf("expected regex notes match with snippet, got count=%d", out.Count)
+		}
+
+		badRes, _, err := enquireLexiconHandler(t.Context(), nil, EnquireLexiconArgs{
+			Query: "[unclosed",
+			Regex: true,
+		})
+		if err != nil || !badRes.IsError {
+			t.Errorf("expected IsError=true for invalid regex, got res=%+v err=%v", badRes, err)
+		}
+	})
+
+	t.Run("input schema advertises search_in enum and q,nq language alias", func(t *testing.T) {
+		s := buildEnquireLexiconInputSchema()
+		if s == nil || s.Properties["search_in"] == nil || len(s.Properties["search_in"].Enum) != 3 {
+			t.Fatalf("expected search_in enum of length 3 in enquire_lexicon schema")
+		}
+		if s.Properties["include_neo"] == nil || s.Properties["offset"] == nil || s.Properties["regex"] == nil {
+			t.Fatalf("expected include_neo, offset, and regex properties in enquire_lexicon schema")
+		}
+	})
+}

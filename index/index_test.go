@@ -1,6 +1,7 @@
 package index
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -247,5 +248,91 @@ func TestDiacriticFoldingAndRanking(t *testing.T) {
 	aliasRes := idx.Search("star", "quenya", "noun", "")
 	if len(aliasRes) != 1 || aliasRes[0].ID != "4" {
 		t.Errorf("Search(star, quenya, noun) = %+v, want id=4", aliasRes)
+	}
+}
+
+func TestResolveLanguages_IncludeNeoAndMulti(t *testing.T) {
+	fixture := []byte(`{"id":"1","word":"Cemendur","language":"q","speech":"masc-name","gloss":"Servant of the Earth"}
+{"id":"2","word":"cemendur","language":"nq","speech":"n","gloss":"farmer"}
+{"id":"3","word":"pêl","language":"s","speech":"n","gloss":"fenced field"}
+{"id":"4","word":"pel-","language":"ns","speech":"vb","gloss":"encircle"}
+`)
+	idx, err := NewIndex(fixture)
+	if err != nil {
+		t.Fatalf("NewIndex failed: %v", err)
+	}
+
+	got, unk := idx.ResolveLanguages("quenya", false)
+	if len(unk) != 0 || len(got) != 1 || got[0] != "q" {
+		t.Errorf("ResolveLanguages(quenya, false) = (%v, %v), want ([q], [])", got, unk)
+	}
+
+	got, unk = idx.ResolveLanguages("quenya", true)
+	if len(unk) != 0 || len(got) != 2 || got[0] != "q" || got[1] != "nq" {
+		t.Errorf("ResolveLanguages(quenya, true) = (%v, %v), want ([q nq], [])", got, unk)
+	}
+
+	got, unk = idx.ResolveLanguages("q,nq", false)
+	if len(unk) != 0 || len(got) != 2 || got[0] != "q" || got[1] != "nq" {
+		t.Errorf("ResolveLanguages(q,nq, false) = (%v, %v), want ([q nq], [])", got, unk)
+	}
+
+	got, unk = idx.ResolveLanguages("sindarin+neo", false)
+	if len(unk) != 0 || len(got) != 2 || got[0] != "s" || got[1] != "ns" {
+		t.Errorf("ResolveLanguages(sindarin+neo, false) = (%v, %v), want ([s ns], [])", got, unk)
+	}
+
+	_, unk = idx.ResolveLanguages("q,klingon", false)
+	if len(unk) != 1 || unk[0] != "klingon" {
+		t.Errorf("ResolveLanguages(q,klingon) unknown = %v, want [klingon]", unk)
+	}
+}
+
+func TestSearchWithOptions_ScopeRegexAndSnippets(t *testing.T) {
+	fixture := []byte(`{"id":"1","word":"resta","language":"nq","speech":"n","gloss":"sowing","notes_cleaned":"Also seen in compound parma-resta meaning library catalog."}
+{"id":"2","word":"sr-rule","language":"aq","speech":"phonetic-rule","gloss":"[sr] became [ss]","notes_cleaned":"In Ancient Quenya medial [sr] became [ss], yielding AQ. lammo."}
+{"id":"3","word":"parma","language":"q","speech":"n","gloss":"book"}
+`)
+	idx, err := NewIndex(fixture)
+	if err != nil {
+		t.Fatalf("NewIndex failed: %v", err)
+	}
+
+	// search_in="head" must NOT match prose-only "parma-resta" inside id=1.
+	headHits, err := idx.SearchWithOptions("parma", SearchOptions{SearchIn: "head"})
+	if err != nil {
+		t.Fatalf("SearchWithOptions(head) error: %v", err)
+	}
+	if len(headHits) != 1 || headHits[0].Word.ID != "3" {
+		t.Errorf("SearchWithOptions(parma, head) = %+v, want only id=3", headHits)
+	}
+
+	// search_in="notes" matches prose notes and populates MatchSnippet.
+	notesHits, err := idx.SearchWithOptions("parma-resta", SearchOptions{SearchIn: "notes", Regex: true})
+	if err != nil {
+		t.Fatalf("SearchWithOptions(notes, regex) error: %v", err)
+	}
+	if len(notesHits) != 1 || notesHits[0].Word.ID != "1" || !strings.Contains(notesHits[0].MatchSnippet, "parma-resta") {
+		t.Errorf("SearchWithOptions(parma-resta, notes, regex) = %+v, want id=1 with snippet", notesHits)
+	}
+
+	// Regex with phonetic brackets \[sr\].
+	bracketHits, err := idx.SearchWithOptions(`\[sr\]`, SearchOptions{SearchIn: "notes", Regex: true})
+	if err != nil {
+		t.Fatalf("SearchWithOptions(\\[sr\\]) error: %v", err)
+	}
+	if len(bracketHits) != 1 || bracketHits[0].Word.ID != "2" {
+		t.Errorf("SearchWithOptions(\\[sr\\]) = %+v, want id=2", bracketHits)
+	}
+
+	// Validation errors: invalid regex, overlong regex, invalid search_in.
+	if _, err := idx.SearchWithOptions("[unclosed", SearchOptions{Regex: true}); err == nil {
+		t.Error("expected error for invalid regex")
+	}
+	if _, err := idx.SearchWithOptions(strings.Repeat("a", 300), SearchOptions{Regex: true}); err == nil {
+		t.Error("expected error for overlong regex")
+	}
+	if _, err := idx.SearchWithOptions("parma", SearchOptions{SearchIn: "bogus"}); err == nil {
+		t.Error("expected error for invalid search_in")
 	}
 }

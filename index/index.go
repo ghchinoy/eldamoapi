@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // FlatWord represents a preprocessed Eldamo entry
@@ -136,6 +139,7 @@ type Index struct {
 	DerivsSource map[string][]string  // Ancestor mapping: WordID -> List of source root/element IDs
 	DerivsTarget map[string][]string  // Descendant mapping: WordID -> List of derived/compound word IDs
 	edgeKinds    map[[2]string]string // (ancestorID, childID) -> "diachronic" | "element"
+	orderedWords []*FlatWord          // Deterministic slice of all words for linear RE2 scans
 
 	searchMeta  map[string]wordSearchMeta
 	languages   map[string]bool
@@ -323,6 +327,7 @@ func NewIndex(jsonData []byte) (*Index, error) {
 	}
 
 	// Build sorted slices of distinct filter values for schema generation & validation.
+	idx.orderedWords = orderedWords
 	idx.langList = sortedKeys(idx.languages)
 	idx.speechList = sortedKeys(idx.speeches)
 	idx.catList = sortedKeys(idx.categories)
@@ -585,6 +590,388 @@ func (idx *Index) ResolveLanguage(raw string) string {
 		return strings.ToLower(trimmed)
 	}
 	return NormalizeLanguage(trimmed)
+}
+
+// neoPairFor maps classical Eldamo language codes to their corresponding
+// Neo-Elvish codes when include_neo is enabled.
+var neoPairFor = map[string]string{
+	"q": "nq",
+	"s": "ns",
+	"p": "np",
+}
+
+// ResolveLanguages parses a single or comma-separated language filter string
+// (supporting aliases like "quenya", "sindarin", "quenya+neo", "sindarin+neo",
+// or "q,nq"), expands Neo-Elvish pairs when includeNeo is true, and returns
+// (validCodes, unknownTokens).
+func (idx *Index) ResolveLanguages(raw string, includeNeo bool) ([]string, []string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	var codes []string
+	var unknown []string
+	addCode := func(code string) {
+		if code == "" {
+			return
+		}
+		codes = appendUnique(codes, code)
+	}
+
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		folded := FoldDiacritics(tok)
+		switch folded {
+		case "quenya+neo", "q+nq":
+			if idx.HasLanguage("q") {
+				addCode("q")
+			}
+			if idx.HasLanguage("nq") {
+				addCode("nq")
+			}
+			continue
+		case "sindarin+neo", "s+ns":
+			if idx.HasLanguage("s") {
+				addCode("s")
+			}
+			if idx.HasLanguage("ns") {
+				addCode("ns")
+			}
+			continue
+		case "primitive+neo", "p+np":
+			if idx.HasLanguage("p") {
+				addCode("p")
+			}
+			if idx.HasLanguage("np") {
+				addCode("np")
+			}
+			continue
+		}
+
+		resolved := idx.ResolveLanguage(tok)
+		if !idx.HasLanguage(resolved) {
+			unknown = appendUnique(unknown, tok)
+			continue
+		}
+		addCode(resolved)
+		if includeNeo {
+			if neo, ok := neoPairFor[resolved]; ok && idx.HasLanguage(neo) {
+				addCode(neo)
+			}
+		}
+	}
+	return codes, unknown
+}
+
+// SearchOptions configures advanced lexicon searches across multiple languages,
+// field scopes ("all", "head", "notes"), and RE2 regular expressions.
+type SearchOptions struct {
+	Languages []string // Resolved Eldamo language codes (empty = all)
+	Speech    string   // Resolved part-of-speech code
+	Category  string   // Normalized semantic category code
+	SearchIn  string   // "all" (default), "head", or "notes"
+	Regex     bool     // Treat query as an RE2 regular expression
+}
+
+// SearchMatch pairs a matched FlatWord with an optional short excerpt when the
+// match occurred inside prose notes.
+type SearchMatch struct {
+	Word         *FlatWord
+	MatchSnippet string
+}
+
+const (
+	maxRegexPatternLen = 256
+	defaultSnippetSize = 160
+)
+
+func notesText(w *FlatWord) string {
+	if w.NotesCleaned != "" {
+		return w.NotesCleaned
+	}
+	return w.Notes
+}
+
+// SearchWithOptions executes a lexicon search with multi-language filtering,
+// field scoping ("all", "head", "notes"), and optional linear-time RE2 regex
+// matching with short notes excerpts.
+func (idx *Index) SearchWithOptions(query string, opts SearchOptions) ([]SearchMatch, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+
+	scope := strings.ToLower(strings.TrimSpace(opts.SearchIn))
+	switch scope {
+	case "", "all":
+		scope = "all"
+	case "head", "notes":
+	default:
+		return nil, fmt.Errorf("invalid search_in %q (expected 'all', 'head', or 'notes')", opts.SearchIn)
+	}
+
+	langSet := make(map[string]bool, len(opts.Languages))
+	for _, l := range opts.Languages {
+		if l != "" {
+			langSet[strings.ToLower(l)] = true
+		}
+	}
+	resolvedSpeech := idx.ResolveSpeech(opts.Speech)
+	resolvedCat := NormalizeCategory(opts.Category)
+
+	matchesFilters := func(w *FlatWord) bool {
+		if len(langSet) > 0 && !langSet[strings.ToLower(w.Language)] {
+			return false
+		}
+		if resolvedSpeech != "" && !strings.EqualFold(w.Speech, resolvedSpeech) {
+			return false
+		}
+		if resolvedCat != "" && !strings.EqualFold(w.Category, resolvedCat) {
+			return false
+		}
+		return true
+	}
+
+	if opts.Regex {
+		if len(q) > maxRegexPatternLen {
+			return nil, fmt.Errorf("regex pattern too long (%d bytes; max %d)", len(q), maxRegexPatternLen)
+		}
+		pattern := q
+		if !strings.HasPrefix(pattern, "(?") {
+			pattern = "(?i)" + pattern
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regex %q: %w", q, err)
+		}
+
+		type scoredMatch struct {
+			match SearchMatch
+			score int
+		}
+		var scored []scoredMatch
+
+		for _, w := range idx.orderedWords {
+			if !matchesFilters(w) {
+				continue
+			}
+			headHit := false
+			notesHit := false
+			var snippet string
+
+			if scope == "all" || scope == "head" {
+				if re.MatchString(w.Word) || re.MatchString(w.Gloss) || re.MatchString(w.NGloss) {
+					headHit = true
+				}
+			}
+			if scope == "all" || scope == "notes" {
+				nt := notesText(w)
+				if nt != "" {
+					if loc := re.FindStringIndex(nt); loc != nil {
+						notesHit = true
+						snippet = extractSnippet(nt, loc[0], loc[1], defaultSnippetSize)
+					}
+				}
+			}
+			if !headHit && !notesHit {
+				continue
+			}
+			meta := idx.searchMeta[w.ID]
+			sc := meta.eraScore + meta.speechScore
+			if headHit {
+				if re.MatchString(w.Word) {
+					sc += 500
+				} else {
+					sc += 300
+				}
+			} else {
+				sc += 50
+			}
+			scored = append(scored, scoredMatch{
+				match: SearchMatch{Word: w, MatchSnippet: snippet},
+				score: sc,
+			})
+		}
+
+		sort.Slice(scored, func(i, j int) bool {
+			if scored[i].score != scored[j].score {
+				return scored[i].score > scored[j].score
+			}
+			wi, wj := scored[i].match.Word, scored[j].match.Word
+			if len(wi.Word) != len(wj.Word) {
+				return len(wi.Word) < len(wj.Word)
+			}
+			return wi.ID < wj.ID
+		})
+
+		out := make([]SearchMatch, len(scored))
+		for i, s := range scored {
+			out[i] = s.match
+		}
+		return out, nil
+	}
+
+	// Non-regex mode: use inverted index + Trie with optional scope narrowing.
+	seen := make(map[string]bool)
+	var ids []string
+
+	for _, id := range idx.keywordMatchIDs(q) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if scope != "notes" {
+		for _, id := range idx.Trie.SearchPrefix(q) {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+
+	// If scope=="notes" and punctuation/bracketed text (e.g. "[sr]") yielded no
+	// inverted-index tokens or needs exact substring matching, fall back to a
+	// case-insensitive linear notes scan.
+	foldedQ := FoldDiacritics(q)
+	tokens := tokenize(q)
+	if scope == "notes" && len(tokens) == 0 {
+		for _, w := range idx.orderedWords {
+			if !matchesFilters(w) {
+				continue
+			}
+			nt := notesText(w)
+			if nt == "" {
+				continue
+			}
+			lowerNT := strings.ToLower(nt)
+			if idxPos := strings.Index(lowerNT, strings.ToLower(q)); idxPos >= 0 {
+				ids = append(ids, w.ID)
+			}
+		}
+	}
+
+	var candidates []*FlatWord
+	for _, id := range ids {
+		w, ok := idx.Words[id]
+		if !ok || !matchesFilters(w) {
+			continue
+		}
+		if scope == "head" {
+			meta := idx.searchMeta[w.ID]
+			headText := meta.foldedWord + " " + meta.foldedGloss + " " + meta.foldedNGloss
+			prefixHit := foldedQ != "" && (strings.HasPrefix(meta.foldedWord, foldedQ) || strings.HasPrefix(meta.strippedWord, stripWordMarkers(foldedQ)))
+			if !prefixHit && !containsAllTokens(headText, tokens) {
+				continue
+			}
+		} else if scope == "notes" {
+			nt := notesText(w)
+			if nt == "" {
+				continue
+			}
+			foldedNotes := FoldDiacritics(nt)
+			if len(tokens) > 0 && !containsAllTokens(foldedNotes, tokens) {
+				continue
+			}
+		}
+		candidates = append(candidates, w)
+	}
+
+	idx.rankResults(q, candidates)
+	out := make([]SearchMatch, len(candidates))
+	for i, w := range candidates {
+		var snippet string
+		if scope == "notes" {
+			snippet = findNotesSnippet(notesText(w), q, tokens, defaultSnippetSize)
+		}
+		out[i] = SearchMatch{Word: w, MatchSnippet: snippet}
+	}
+	return out, nil
+}
+
+func containsAllTokens(haystack string, tokens []string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	for _, tok := range tokens {
+		if !strings.Contains(haystack, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func findNotesSnippet(text, query string, tokens []string, maxRunes int) string {
+	if text == "" {
+		return ""
+	}
+	lower := strings.ToLower(text)
+	if pos := strings.Index(lower, strings.ToLower(query)); pos >= 0 {
+		return extractSnippet(text, pos, pos+len(query), maxRunes)
+	}
+	for _, tok := range tokens {
+		if pos := strings.Index(lower, tok); pos >= 0 {
+			return extractSnippet(text, pos, pos+len(tok), maxRunes)
+		}
+	}
+	return extractSnippet(text, 0, min(len(text), 1), maxRunes)
+}
+
+// extractSnippet returns a UTF-8 rune-safe context window (~maxRunes) centered
+// around byte offsets [matchStart:matchEnd] in text.
+func extractSnippet(text string, matchStart, matchEnd, maxRunes int) string {
+	if text == "" || maxRunes <= 0 {
+		return ""
+	}
+	if matchStart < 0 {
+		matchStart = 0
+	}
+	if matchStart > len(text) {
+		matchStart = len(text)
+	}
+	if matchEnd < matchStart {
+		matchEnd = matchStart
+	}
+	if matchEnd > len(text) {
+		matchEnd = len(text)
+	}
+
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return strings.TrimSpace(text)
+	}
+
+	startRune := utf8.RuneCountInString(text[:matchStart])
+	endRune := utf8.RuneCountInString(text[:matchEnd])
+	matchLen := endRune - startRune
+	pad := max((maxRunes-matchLen)/2, 0)
+
+	winStart := startRune - pad
+	winEnd := endRune + pad
+	if winStart < 0 {
+		winEnd = min(len(runes), winEnd-winStart)
+		winStart = 0
+	}
+	if winEnd > len(runes) {
+		winStart = max(0, winStart-(winEnd-len(runes)))
+		winEnd = len(runes)
+	}
+	if winEnd-winStart > maxRunes {
+		winEnd = winStart + maxRunes
+	}
+
+	snippet := strings.TrimSpace(string(runes[winStart:winEnd]))
+	if winStart > 0 {
+		snippet = "…" + snippet
+	}
+	if winEnd < len(runes) {
+		snippet += "…"
+	}
+	return snippet
 }
 
 // ResolveSpeech normalizes a user-supplied part-of-speech filter, preserving

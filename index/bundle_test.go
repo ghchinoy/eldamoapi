@@ -294,6 +294,51 @@ func TestEmbeddedBundleRootAnchorsAndStructuredLineage(t *testing.T) {
 	if !hasDiachronic || !hasElement {
 		t.Errorf("expected both diachronic and element edge kinds, got diachronic=%v element=%v", hasDiachronic, hasElement)
 	}
+
+	// Phase 2 (P1): strict "quenya" hides NQ. cemendur, while include_neo=true and "q,nq" surface both.
+	strictLangs, unk := idx.ResolveLanguages("quenya", false)
+	if len(unk) != 0 {
+		t.Fatalf("unexpected unknown langs: %v", unk)
+	}
+	strictHits, err := idx.SearchWithOptions("cemendur", index.SearchOptions{Languages: strictLangs})
+	if err != nil {
+		t.Fatalf("strict cemendur search error: %v", err)
+	}
+	for _, m := range strictHits {
+		if m.Word.Language == "nq" {
+			t.Errorf("strict quenya search unexpectedly returned nq entry %s", m.Word.ID)
+		}
+	}
+
+	neoLangs, unk := idx.ResolveLanguages("quenya", true)
+	if len(unk) != 0 {
+		t.Fatalf("unexpected unknown langs: %v", unk)
+	}
+	neoHits, err := idx.SearchWithOptions("cemendur", index.SearchOptions{Languages: neoLangs})
+	if err != nil {
+		t.Fatalf("include_neo cemendur search error: %v", err)
+	}
+	var foundQ, foundNQ bool
+	for _, m := range neoHits {
+		if m.Word.ID == "1006418195" {
+			foundQ = true
+		}
+		if m.Word.ID == "162356279" {
+			foundNQ = true
+		}
+	}
+	if !foundQ || !foundNQ {
+		t.Errorf("include_neo cemendur search expected both Q. Cemendur (1006418195) and NQ. cemendur (162356279), got foundQ=%v foundNQ=%v", foundQ, foundNQ)
+	}
+
+	// Phase 3 (P2): RE2 regex notes search surfaces buried prose mentions with snippets.
+	srHits, err := idx.SearchWithOptions(`\[sr\]`, index.SearchOptions{SearchIn: "notes", Regex: true})
+	if err != nil {
+		t.Fatalf("regex notes search for \\[sr\\] error: %v", err)
+	}
+	if len(srHits) == 0 || srHits[0].MatchSnippet == "" {
+		t.Errorf("expected regex notes search for \\[sr\\] to return matches with snippet, got %d hits", len(srHits))
+	}
 }
 
 func TestCompareBundles(t *testing.T) {

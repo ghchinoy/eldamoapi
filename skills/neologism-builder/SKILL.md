@@ -71,6 +71,8 @@ When joining words in Sindarin, you must handle consonant clashes and mutations:
 
 1.  **Etymological Root Search & Historical Pathing:**
     *   Use `enquire_lexicon` to find core primitive roots (e.g., √YAB for "fruit", √KEM for "earth").
+    *   **Check Neo-Elvish prior art before coining:** `language: "q"` / `"quenya"` and `"s"` / `"sindarin"` filter strictly to Tolkien's late-period corpus and omit fan/Neo-Elvish entries (`nq`, `ns`). Pass `include_neo: true` (or `language: "q,nq"` / `"s,ns"`, or omit `language`) when checking whether a community neologism already exists!
+    *   Use `search_in: "notes"` with `regex: true` when verifying phonological sound-change rules (e.g. `\[sr\]`) or buried compound mentions across prose notes.
     *   Reconstruct step-by-step: `Root (e.g., √PAR) -> Primitive (e.g., *parmā) -> Quenya/Sindarin Child (e.g., parma/parf)`.
 2.  **Word-Family Expansion:**
     *   Do not stop at a single noun. Proactively expand the neologism into its relevant word-family:

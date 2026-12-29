@@ -55,11 +55,15 @@ const (
 )
 
 type EnquireLexiconArgs struct {
-	Query    string `json:"query" jsonschema:"The keyword or prefix to search for (diacritic-insensitive, e.g., 'star', 'flower', 'elendil', 'namarie')."`
-	Language string `json:"language,omitempty" jsonschema:"Optional Eldamo language code (e.g., 'q' Quenya, 'nq' Neo-Quenya, 's' Sindarin, 'ns' Neo-Sindarin, 'p' Primitive Elvish, 'n' Noldorin, 't' Telerin, 'ad' Adunaic). Common names like 'quenya' or 'sindarin' are also normalized."`
-	Speech   string `json:"speech,omitempty" jsonschema:"Optional part-of-speech code (e.g., 'n' noun, 'vb' verb, 'adj' adjective, 'adv' adverb, 'root', 'phrase', 'masc-name', 'fem-name', 'place-name', 'proper-name', 'suf', 'pref'). English names like 'noun' or 'verb' are also normalized."`
-	Category string `json:"category,omitempty" jsonschema:"Optional Eldamo semantic taxonomy category code (e.g., 'PW_SR' Stars, 'AN_BI' Birds, 'GR_PN' Pronouns). Use language='nq'/'ns' for Neo-Elvish or speech='root' for roots."`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Maximum number of ranked matches to return (default 20, max 50). Results are ranked by exact headword/gloss match and late-conception era first; check 'total' and narrow with filters or raise 'limit' if needed."`
+	Query      string `json:"query" jsonschema:"The keyword, prefix, or (when regex=true) RE2 regular expression to search for (diacritic-insensitive in standard mode, e.g., 'star', 'elendil', 'namarie')."`
+	Language   string `json:"language,omitempty" jsonschema:"Optional Eldamo language filter (e.g., 'q' Late Quenya, 'nq' Neo-Quenya, 's' Sindarin, 'ns' Neo-Sindarin, 'p' Primitive Elvish, 'n' Noldorin, 't' Telerin, 'ad' Adunaic, or common names like 'quenya'/'sindarin'). Note: 'q'/'quenya' and 's'/'sindarin' filter strictly to Tolkien's late-period corpus and exclude Neo-Elvish unless include_neo=true, language='q,nq'/'s,ns', or language is omitted."`
+	IncludeNeo bool   `json:"include_neo,omitempty" jsonschema:"When true, expands classical language filters to include their Neo-Elvish counterparts ('q'->'q,nq', 's'->'s,ns', 'p'->'p,np') so fan/Neo-Elvish neologisms are not hidden."`
+	Speech     string `json:"speech,omitempty" jsonschema:"Optional part-of-speech code (e.g., 'n' noun, 'vb' verb, 'adj' adjective, 'adv' adverb, 'root', 'phrase', 'masc-name', 'fem-name', 'place-name', 'proper-name', 'suf', 'pref'). English names like 'noun' or 'verb' are also normalized."`
+	Category   string `json:"category,omitempty" jsonschema:"Optional Eldamo semantic taxonomy category code (e.g., 'PW_SR' Stars, 'AN_BI' Birds, 'GR_PN' Pronouns). Use language='nq'/'ns' (or include_neo=true) for Neo-Elvish or speech='root' for roots."`
+	SearchIn   string `json:"search_in,omitempty" jsonschema:"Field scope: 'all' (default: word, gloss, ngloss, and prose notes), 'head' (headword + glosses only), or 'notes' (prose notes and phonetic rules only, returning match_snippet excerpts)."`
+	Regex      bool   `json:"regex,omitempty" jsonschema:"When true, interpret query as a case-insensitive linear-time Go RE2 regular expression (great for phonetic rules like '\\[sr\\]' or buried compound mentions in notes)."`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum number of ranked matches to return per page (default 20, max 50). Use offset to paginate beyond 50 matches."`
+	Offset     int    `json:"offset,omitempty" jsonschema:"Number of ranked matches to skip for pagination (default 0). Check 'total' and 'has_more' to fetch subsequent pages."`
 }
 
 type GetWordDetailsArgs struct {
@@ -116,10 +120,11 @@ type LexiconEntrySummary struct {
 	Tengwar    string   `json:"tengwar,omitempty"`
 	Category   string   `json:"category,omitempty"`
 	Mark       string   `json:"mark,omitempty"`
-	Vetted     string   `json:"vetted,omitempty"`
-	Derivs     []string `json:"derivs,omitempty"`
-	Elements   []string `json:"elements,omitempty"`
-	Precursors []string `json:"precursors,omitempty"`
+	Vetted       string   `json:"vetted,omitempty"`
+	Derivs       []string `json:"derivs,omitempty"`
+	Elements     []string `json:"elements,omitempty"`
+	Precursors   []string `json:"precursors,omitempty"`
+	MatchSnippet string   `json:"match_snippet,omitempty"`
 }
 
 // WordDetail is the structured detail view for get_word_details. It includes
@@ -258,15 +263,23 @@ func formatSummaryLine(s *LexiconEntrySummary) string {
 	if gloss == "" {
 		gloss = s.NGloss
 	}
+	var line string
 	if gloss != "" {
-		return fmt.Sprintf("- [%s] %s (%s, %s): %s", s.ID, s.Word, s.Language, s.Speech, gloss)
+		line = fmt.Sprintf("- [%s] %s (%s, %s): %s", s.ID, s.Word, s.Language, s.Speech, gloss)
+	} else {
+		line = fmt.Sprintf("- [%s] %s (%s, %s)", s.ID, s.Word, s.Language, s.Speech)
 	}
-	return fmt.Sprintf("- [%s] %s (%s, %s)", s.ID, s.Word, s.Language, s.Speech)
+	if s.MatchSnippet != "" {
+		line += fmt.Sprintf("  |  note match: %q", s.MatchSnippet)
+	}
+	return line
 }
 
 type EnquireLexiconResult struct {
 	Total   int                    `json:"total"`
 	Count   int                    `json:"count"`
+	Offset  int                    `json:"offset,omitempty"`
+	HasMore bool                   `json:"has_more,omitempty"`
 	Matches []*LexiconEntrySummary `json:"matches"`
 }
 
@@ -431,19 +444,35 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 
 func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args EnquireLexiconArgs) (*mcp.CallToolResult, *EnquireLexiconResult, error) {
 	query := strings.TrimSpace(args.Query)
-	resolvedLang := lexiconIndex.ResolveLanguage(args.Language)
+	resolvedLangs, unknownLangs := lexiconIndex.ResolveLanguages(args.Language, args.IncludeNeo)
 	resolvedSpeech := lexiconIndex.ResolveSpeech(args.Speech)
 	resolvedCat := index.NormalizeCategory(args.Category)
+	searchIn := strings.ToLower(strings.TrimSpace(args.SearchIn))
+	if searchIn == "" {
+		searchIn = "all"
+	}
 
 	var filters []string
-	if resolvedLang != "" {
-		filters = append(filters, fmt.Sprintf("language=%q", resolvedLang))
+	if len(resolvedLangs) > 0 {
+		filters = append(filters, fmt.Sprintf("languages=%q", strings.Join(resolvedLangs, ",")))
+	}
+	if args.IncludeNeo {
+		filters = append(filters, "include_neo=true")
 	}
 	if resolvedSpeech != "" {
 		filters = append(filters, fmt.Sprintf("speech=%q", resolvedSpeech))
 	}
 	if resolvedCat != "" {
 		filters = append(filters, fmt.Sprintf("category=%q", resolvedCat))
+	}
+	if searchIn != "all" {
+		filters = append(filters, fmt.Sprintf("search_in=%q", searchIn))
+	}
+	if args.Regex {
+		filters = append(filters, "regex=true")
+	}
+	if args.Offset > 0 {
+		filters = append(filters, fmt.Sprintf("offset=%d", args.Offset))
 	}
 	filterStr := "none"
 	if len(filters) > 0 {
@@ -460,10 +489,10 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 		}, nil, nil
 	}
 
-	if resolvedLang != "" && !lexiconIndex.HasLanguage(resolvedLang) {
+	if len(unknownLangs) > 0 {
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q. Common Eldamo codes: q (Quenya), nq (Neo-Quenya), s (Sindarin), ns (Neo-Sindarin), p (Primitive Elvish), n (Noldorin), t (Telerin), ad (Adunaic).", args.Language)},
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q. Common Eldamo codes: q (Quenya), nq (Neo-Quenya), s (Sindarin), ns (Neo-Sindarin), p (Primitive Elvish), n (Noldorin), t (Telerin), ad (Adunaic); combine with comma ('q,nq') or set include_neo=true.", strings.Join(unknownLangs, ", "))},
 			},
 			IsError: true,
 		}, nil, nil
@@ -479,22 +508,44 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 	if resolvedCat != "" && !lexiconIndex.HasCategory(resolvedCat) {
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown category filter %q. Category uses Eldamo semantic taxonomy codes (e.g., PW_SR for Stars, AN_BI for Birds, GR_PN for Pronouns); use language='nq'/'ns' for Neo-Elvish or speech='root' for roots.", args.Category)},
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown category filter %q. Category uses Eldamo semantic taxonomy codes (e.g., PW_SR for Stars, AN_BI for Birds, GR_PN for Pronouns); use language='nq'/'ns' (or include_neo=true) for Neo-Elvish or speech='root' for roots.", args.Category)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	if args.Offset < 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: offset cannot be negative"},
 			},
 			IsError: true,
 		}, nil, nil
 	}
 
-	combined := lexiconIndex.Search(query, resolvedLang, resolvedSpeech, resolvedCat)
+	combined, err := lexiconIndex.SearchWithOptions(query, index.SearchOptions{
+		Languages: resolvedLangs,
+		Speech:    resolvedSpeech,
+		Category:  resolvedCat,
+		SearchIn:  searchIn,
+		Regex:     args.Regex,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
 	if len(combined) == 0 {
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{Text: fmt.Sprintf("No matches found for query %q with the specified filters.", query)},
 			},
-		}, &EnquireLexiconResult{Total: 0, Count: 0, Matches: []*LexiconEntrySummary{}}, nil
+		}, &EnquireLexiconResult{Total: 0, Count: 0, Offset: args.Offset, HasMore: false, Matches: []*LexiconEntrySummary{}}, nil
 	}
 
-	// Apply requested limit (default 20, capped at 50)
+	// Apply requested limit (default 20, capped at 50) and offset pagination.
 	maxResults := args.Limit
 	if maxResults <= 0 {
 		maxResults = defaultSearchLimit
@@ -502,12 +553,32 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 	if maxResults > maxSearchLimit {
 		maxResults = maxSearchLimit
 	}
-	limit := min(len(combined), maxResults)
-	summaries := summarizeWords(combined[:limit])
+	offset := args.Offset
+	if offset >= len(combined) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Found %d total matches, but offset %d is beyond the last result.", len(combined), offset)},
+			},
+		}, &EnquireLexiconResult{Total: len(combined), Count: 0, Offset: offset, HasMore: false, Matches: []*LexiconEntrySummary{}}, nil
+	}
+
+	end := min(offset+maxResults, len(combined))
+	page := combined[offset:end]
+	hasMore := end < len(combined)
+	summaries := make([]*LexiconEntrySummary, len(page))
+	for i, m := range page {
+		s := summarizeWord(m.Word)
+		s.MatchSnippet = m.MatchSnippet
+		summaries[i] = s
+	}
 
 	var sb strings.Builder
-	if len(combined) > limit {
-		fmt.Fprintf(&sb, "Found %d matches (showing top %d of %d; narrow with filters or pass limit up to %d):\n", len(combined), limit, len(combined), maxSearchLimit)
+	if offset > 0 || hasMore {
+		fmt.Fprintf(&sb, "Found %d matches (showing %d–%d of %d", len(combined), offset+1, end, len(combined))
+		if hasMore {
+			fmt.Fprintf(&sb, "; pass offset=%d for next page or narrow with filters", end)
+		}
+		sb.WriteString("):\n")
 	} else {
 		fmt.Fprintf(&sb, "Found %d matches:\n", len(combined))
 	}
@@ -526,10 +597,12 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 	}
 	sb.WriteString("\nCall get_word_details(id) or read eldamo://word/{id} for complete Eldamo notes and citations.")
 
-	log.Printf("[Tool Result] enquire_lexicon: found %d matches (returned top %d) for query=%q", len(combined), limit, query)
+	log.Printf("[Tool Result] enquire_lexicon: found %d matches (returned %d at offset=%d) for query=%q", len(combined), len(summaries), offset, query)
 	out := &EnquireLexiconResult{
 		Total:   len(combined),
-		Count:   limit,
+		Count:   len(summaries),
+		Offset:  offset,
+		HasMore: hasMore,
 		Matches: summaries,
 	}
 	return &mcp.CallToolResult{
@@ -999,8 +1072,10 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 // prompts, resources, resource templates, completions, and SEP-2549 cache hints.
 var (
 	commonLanguageAliases = []string{
-		"quenya", "neo-quenya", "sindarin", "neo-sindarin",
-		"primitive", "noldorin", "telerin", "adunaic", "khuzdul", "gnomish",
+		"quenya", "neo-quenya", "quenya+neo", "q,nq",
+		"sindarin", "neo-sindarin", "sindarin+neo", "s,ns",
+		"primitive", "primitive+neo", "p,np",
+		"noldorin", "telerin", "adunaic", "khuzdul", "gnomish",
 	}
 	commonSpeechAliases = []string{
 		"noun", "verb", "adjective", "adverb", "pronoun",
@@ -1035,6 +1110,9 @@ func buildEnquireLexiconInputSchema() *jsonschema.Schema {
 		if prop := s.Properties["speech"]; prop != nil {
 			prop.Enum = mergeUniqueStrings(lexiconIndex.Speeches(), commonSpeechAliases)
 		}
+	}
+	if prop := s.Properties["search_in"]; prop != nil {
+		prop.Enum = []any{"all", "head", "notes"}
 	}
 	return s
 }
