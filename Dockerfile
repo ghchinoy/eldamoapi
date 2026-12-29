@@ -15,8 +15,8 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o eldamo-mcp-server .
 
 # Stage optional quantized vector sidecar (present when scripts/deploy.sh fetches it,
-# empty directory when building offline/minimal images)
-RUN mkdir -p /app/optional-data && (cp data/eldamo-vectors.bin.gz /app/optional-data/ 2>/dev/null || true)
+# empty directory when building offline/minimal images); ensure world-readable 0644 for distroless nonroot.
+RUN mkdir -p /app/optional-data && if [ -f data/eldamo-vectors.bin.gz ]; then cp data/eldamo-vectors.bin.gz /app/optional-data/ && chmod 0644 /app/optional-data/eldamo-vectors.bin.gz; fi
 
 # Stage 2: Create a minimal, highly secure runtime container
 FROM gcr.io/distroless/static-debian12:nonroot

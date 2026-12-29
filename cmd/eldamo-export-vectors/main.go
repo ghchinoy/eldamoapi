@@ -121,14 +121,14 @@ func main() {
 	if err := index.WriteVectorIndexGzip(&gzBuf, meta, quant, dims, ids, vecs); err != nil {
 		log.Fatalf("write ELDV sidecar: %v", err)
 	}
-	if err := os.WriteFile(*outPath, gzBuf.Bytes(), 0o600); err != nil {
+	if err := os.WriteFile(*outPath, gzBuf.Bytes(), 0o644); err != nil {
 		log.Fatalf("write %q: %v", *outPath, err)
 	}
 
 	sum := sha256.Sum256(gzBuf.Bytes())
 	shaHex := hex.EncodeToString(sum[:])
 	if *shaPath != "" {
-		if err := os.WriteFile(*shaPath, []byte(shaHex+"  "+*outPath+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(*shaPath, []byte(shaHex+"  "+*outPath+"\n"), 0o644); err != nil {
 			log.Fatalf("write %q: %v", *shaPath, err)
 		}
 	}
