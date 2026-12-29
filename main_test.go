@@ -1777,3 +1777,82 @@ func TestEnquireLexicon_IncludeNeoPaginationAndRegex(t *testing.T) {
 		}
 	})
 }
+
+func TestSemanticSearchLexicon_ConditionalAndHandler(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	origVI, origEmb := vectorIndex, queryEmbedder
+	t.Cleanup(func() {
+		vectorIndex, queryEmbedder = origVI, origEmb
+	})
+
+	t.Run("self-hides and rejects calls when unconfigured", func(t *testing.T) {
+		vectorIndex, queryEmbedder = nil, nil
+		if semanticSearchEnabled() {
+			t.Fatal("expected semanticSearchEnabled()=false when unconfigured")
+		}
+		res, _, err := semanticSearchLexiconHandler(t.Context(), nil, SemanticSearchArgs{Query: "starlight"})
+		if err != nil || !res.IsError {
+			t.Errorf("expected IsError=true when unconfigured, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("returns ranked hybrid matches with similarity and concise v26 text", func(t *testing.T) {
+		var buf bytes.Buffer
+		ids := []uint64{1319998893, 4063999805} // Q. elen (star), Q. calma (lamp)
+		raw := []float32{
+			0.99, 0.05, 0, 0, // elen
+			0.10, 0.99, 0, 0, // calma
+		}
+		if err := index.WriteVectorIndexGzip(&buf, index.VectorMeta{
+			EldamoVersion:  "0.8.14",
+			EmbeddingModel: "gemini-embedding-2",
+		}, index.QuantInt8, 4, ids, raw); err != nil {
+			t.Fatalf("WriteVectorIndexGzip failed: %v", err)
+		}
+		vi, err := index.LoadVectorIndexGzip(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("LoadVectorIndexGzip failed: %v", err)
+		}
+		vectorIndex = vi
+		queryEmbedder = newCachedQueryEmbedder(&countingEmbedder{vec: []float32{1, 0, 0, 0}}, 16)
+
+		if !semanticSearchEnabled() {
+			t.Fatal("expected semanticSearchEnabled()=true")
+		}
+
+		// Pure semantic mode against our 2-vector synthetic index returns exact 2 matches with Q. elen first.
+		res, out, err := semanticSearchLexiconHandler(t.Context(), nil, SemanticSearchArgs{
+			Query:  "silver starlight",
+			Hybrid: boolPtr(false),
+			Limit:  5,
+		})
+		if err != nil || out == nil || res.IsError {
+			t.Fatalf("semanticSearchLexiconHandler(pure) failed: res=%+v err=%v", res, err)
+		}
+		if out.Count != 2 || out.Matches[0].ID != "1319998893" || out.Matches[0].Similarity < 0.9 {
+			t.Errorf("unexpected pure semantic output: count=%d first=%+v", out.Count, out.Matches[0])
+		}
+
+		// Default hybrid RRF mode fuses keyword matches ("star") with vector hits and still ranks Q. elen #1.
+		hRes, hOut, err := semanticSearchLexiconHandler(t.Context(), nil, SemanticSearchArgs{
+			Query: "star",
+			Limit: 5,
+		})
+		if err != nil || hOut == nil || hRes.IsError {
+			t.Fatalf("semanticSearchLexiconHandler(hybrid) failed: res=%+v err=%v", hRes, err)
+		}
+		if !hOut.Hybrid || hOut.Count == 0 || hOut.Matches[0].ID != "1319998893" {
+			t.Errorf("unexpected hybrid semantic output: hybrid=%v count=%d first=%+v", hOut.Hybrid, hOut.Count, hOut.Matches[0])
+		}
+	})
+}

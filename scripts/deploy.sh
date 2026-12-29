@@ -161,6 +161,31 @@ if [ -n "${GEMINI_THINKING_LEVEL:-}" ]; then
     echo "-> Configured Gemini thinking level override: $GEMINI_THINKING_LEVEL"
 fi
 
+# Optional pure-Go semantic search sidecar (data/eldamo-vectors.bin.gz).
+# Never committed to Git; fetch from GCS when ELDAMO_VECTORS_GCS_URI is set,
+# or use a locally exported sidecar (make export-vectors).
+VECTORS_LOCAL="data/eldamo-vectors.bin.gz"
+if [ -n "${ELDAMO_VECTORS_GCS_URI:-}" ]; then
+    if [ ! -f "$VECTORS_LOCAL" ] || [ "${REFRESH_VECTORS:-0}" = "1" ]; then
+        echo "-> Fetching vector sidecar from $ELDAMO_VECTORS_GCS_URI..."
+        gcloud storage cp "$ELDAMO_VECTORS_GCS_URI" "$VECTORS_LOCAL"
+    fi
+fi
+if [ -f "$VECTORS_LOCAL" ]; then
+    if [ -n "${ELDAMO_VECTORS_SHA256:-}" ]; then
+        ACTUAL_SHA="$(shasum -a 256 "$VECTORS_LOCAL" | awk '{print $1}')"
+        if [ "$ACTUAL_SHA" != "$ELDAMO_VECTORS_SHA256" ]; then
+            echo "Error: $VECTORS_LOCAL SHA-256 mismatch (got $ACTUAL_SHA, want $ELDAMO_VECTORS_SHA256)" >&2
+            exit 1
+        fi
+        echo "-> Verified vector sidecar SHA-256 ($ACTUAL_SHA)"
+    fi
+    GEMINI_EMBED_MODEL="${GEMINI_EMBED_MODEL:-gemini-embedding-2-preview}"
+    GEMINI_EMBED_LOCATION="${GEMINI_EMBED_LOCATION:-us-central1}"
+    ENV_VARS="$ENV_VARS,ELDAMO_VECTORS_PATH=/data/eldamo-vectors.bin.gz,GEMINI_EMBED_MODEL=$GEMINI_EMBED_MODEL,GEMINI_EMBED_LOCATION=$GEMINI_EMBED_LOCATION"
+    echo "-> Enabled semantic_search_lexicon (model=$GEMINI_EMBED_MODEL, location=$GEMINI_EMBED_LOCATION, sidecar=$(du -h "$VECTORS_LOCAL" | cut -f1))"
+fi
+
 echo "Deploying with environment variables: FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID, FIREBASE_DATABASE=$FIREBASE_DATABASE"
 echo "Deploying..."
 

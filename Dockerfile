@@ -14,13 +14,18 @@ COPY . .
 # Compile the binary with CGO disabled and strip symbols to minimize container size
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o eldamo-mcp-server .
 
+# Stage optional quantized vector sidecar (present when scripts/deploy.sh fetches it,
+# empty directory when building offline/minimal images)
+RUN mkdir -p /app/optional-data && (cp data/eldamo-vectors.bin.gz /app/optional-data/ 2>/dev/null || true)
+
 # Stage 2: Create a minimal, highly secure runtime container
 FROM gcr.io/distroless/static-debian12:nonroot
 
 WORKDIR /
 
-# Copy the compiled static binary from the builder stage
+# Copy the compiled static binary and optional vector sidecar from the builder stage
 COPY --from=builder /app/eldamo-mcp-server /eldamo-mcp-server
+COPY --from=builder /app/optional-data /data
 
 # Cloud Run injects the PORT environment variable and expects the container to listen on it
 EXPOSE 8080

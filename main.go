@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -64,6 +65,28 @@ type EnquireLexiconArgs struct {
 	Regex      bool   `json:"regex,omitempty" jsonschema:"When true, interpret query as a case-insensitive linear-time Go RE2 regular expression (great for phonetic rules like '\\[sr\\]' or buried compound mentions in notes)."`
 	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum number of ranked matches to return per page (default 20, max 50). Use offset to paginate beyond 50 matches."`
 	Offset     int    `json:"offset,omitempty" jsonschema:"Number of ranked matches to skip for pagination (default 0). Check 'total' and 'has_more' to fetch subsequent pages."`
+}
+
+type SemanticSearchArgs struct {
+	Query      string `json:"query" jsonschema:"Natural-language concept, poetic image, or phrase to search semantically (e.g., 'melancholy sunset', 'shipbuilder of the western havens', 'library catalog')."`
+	Language   string `json:"language,omitempty" jsonschema:"Optional Eldamo language filter ('q', 'nq', 's', 'ns', 'p', 'quenya', 'sindarin', or comma-separated 'q,nq'/'s,ns')."`
+	IncludeNeo bool   `json:"include_neo,omitempty" jsonschema:"When true, expands classical language filters to include Neo-Elvish counterparts ('q'->'q,nq', 's'->'s,ns', 'p'->'p,np')."`
+	Speech     string `json:"speech,omitempty" jsonschema:"Optional part-of-speech filter ('n', 'vb', 'adj', 'root', etc.). Non-lexical grammar/phonetic-rule entries are excluded by default unless explicitly requested here."`
+	Category   string `json:"category,omitempty" jsonschema:"Optional Eldamo semantic taxonomy category code (e.g., 'PW_SR', 'AN_BI')."`
+	Hybrid     *bool  `json:"hybrid,omitempty" jsonschema:"When true (default), fuses semantic similarity with deterministic keyword search via RRF (k=60) and a gentle era-tier tiebreaker."`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum number of ranked conceptual matches to return (default 10, max 30)."`
+}
+
+type SemanticSearchEntry struct {
+	*LexiconEntrySummary
+	Similarity float32 `json:"similarity"`
+}
+
+type SemanticSearchResult struct {
+	Count          int                    `json:"count"`
+	Hybrid         bool                   `json:"hybrid"`
+	EmbeddingModel string                 `json:"embedding_model"`
+	Matches        []*SemanticSearchEntry `json:"matches"`
 }
 
 type GetWordDetailsArgs struct {
@@ -612,6 +635,147 @@ func enquireLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args E
 	}, out, nil
 }
 
+func semanticSearchLexiconHandler(ctx context.Context, req *mcp.CallToolRequest, args SemanticSearchArgs) (*mcp.CallToolResult, *SemanticSearchResult, error) {
+	if !semanticSearchEnabled() {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: semantic search is not configured on this server"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: query cannot be empty"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	resolvedLangs, unknownLangs := lexiconIndex.ResolveLanguages(args.Language, args.IncludeNeo)
+	if len(unknownLangs) > 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q.", strings.Join(unknownLangs, ", "))},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	resolvedSpeech := lexiconIndex.ResolveSpeech(args.Speech)
+	if resolvedSpeech != "" && !lexiconIndex.HasSpeech(resolvedSpeech) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown speech filter %q.", args.Speech)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	resolvedCat := index.NormalizeCategory(args.Category)
+	if resolvedCat != "" && !lexiconIndex.HasCategory(resolvedCat) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown category filter %q.", args.Category)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	hybrid := true
+	if args.Hybrid != nil {
+		hybrid = *args.Hybrid
+	}
+
+	tEmb := time.Now()
+	qVec, cacheHit, err := queryEmbedder.EmbedQuery(ctx, query)
+	embedMs := time.Since(tEmb).Milliseconds()
+	if err != nil {
+		log.Printf("[Tool Result] semantic_search_lexicon: embedding failed for %q: %v", query, err)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: failed to embed query: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	tScan := time.Now()
+	matches, err := lexiconIndex.SemanticSearch(vectorIndex, query, qVec, index.VectorSearchOptions{
+		Languages: resolvedLangs,
+		Speech:    resolvedSpeech,
+		Category:  resolvedCat,
+		Hybrid:    hybrid,
+		Limit:     args.Limit,
+	})
+	scanMs := time.Since(tScan).Milliseconds()
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	slog.Info("mcp semantic search completed",
+		"event", "mcp_semantic_search",
+		"hybrid", hybrid,
+		"cache_hit", cacheHit,
+		"embedding_ms", embedMs,
+		"scan_ms", scanMs,
+		"result_count", len(matches),
+		"model", queryEmbedder.ModelName(),
+	)
+
+	entries := make([]*SemanticSearchEntry, len(matches))
+	for i, m := range matches {
+		entries[i] = &SemanticSearchEntry{
+			LexiconEntrySummary: summarizeWord(m.Word),
+			Similarity:          float32(math.Round(float64(m.Similarity)*10000) / 10000),
+		}
+	}
+
+	if len(entries) == 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("No conceptual matches found for %q with the specified filters.", query)},
+			},
+		}, &SemanticSearchResult{Count: 0, Hybrid: hybrid, EmbeddingModel: queryEmbedder.ModelName(), Matches: []*SemanticSearchEntry{}}, nil
+	}
+
+	var sb strings.Builder
+	mode := "hybrid RRF"
+	if !hybrid {
+		mode = "pure semantic"
+	}
+	fmt.Fprintf(&sb, "Found %d conceptual matches (%s):\n", len(entries), mode)
+	previewCount := len(entries)
+	if isStructuredFirstClient(req) && previewCount > 8 {
+		previewCount = 8
+	}
+	for _, e := range entries[:previewCount] {
+		fmt.Fprintf(&sb, "%s [sim=%.3f]\n", formatSummaryLine(e.LexiconEntrySummary), e.Similarity)
+	}
+	if previewCount < len(entries) {
+		fmt.Fprintf(&sb, "… plus %d more matches in structuredContent.matches.\n", len(entries)-previewCount)
+	}
+	sb.WriteString("\nCall get_word_details(id) or read eldamo://word/{id} for complete Eldamo notes and citations.")
+
+	out := &SemanticSearchResult{
+		Count:          len(entries),
+		Hybrid:         hybrid,
+		EmbeddingModel: queryEmbedder.ModelName(),
+		Matches:        entries,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, out, nil
+}
+
 func getWordDetailsHandler(ctx context.Context, req *mcp.CallToolRequest, args GetWordDetailsArgs) (*mcp.CallToolResult, *GetWordDetailsResult, error) {
 	id := strings.TrimSpace(args.ID)
 	log.Printf("[Tool Call] get_word_details: id=%q", id)
@@ -1117,6 +1281,22 @@ func buildEnquireLexiconInputSchema() *jsonschema.Schema {
 	return s
 }
 
+func buildSemanticSearchInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[SemanticSearchArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if lexiconIndex != nil {
+		if prop := s.Properties["language"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
+		}
+		if prop := s.Properties["speech"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Speeches(), commonSpeechAliases)
+		}
+	}
+	return s
+}
+
 func buildGetDerivationsInputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[GetDerivationsArgs](nil)
 	if err != nil {
@@ -1273,6 +1453,23 @@ func createMCPServer() *mcp.Server {
 			OpenWorldHint:   boolPtr(false),
 		},
 	}, getEtymologyGraphHandler)
+
+	if semanticSearchEnabled() {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "semantic_search_lexicon",
+			Title:       "Conceptual Semantic Search",
+			Description: "Conceptual and poetic meaning search over the Eldamo Tolkien lexicon using quantized 768-dim embeddings (with RRF hybrid fusion and era-tier ranking by default). Ideal for metaphorical neologism discovery (e.g. 'melancholy sunset', 'shipbuilder of the western havens', 'library catalog') where exact keyword search returns few or no hits. Use enquire_lexicon for exact Elvish forms, diacritic prefix lookup, or regex notes sweeps.",
+			InputSchema: buildSemanticSearchInputSchema(),
+			Icons:       eldamoIcons,
+			Annotations: &mcp.ToolAnnotations{
+				Title:           "Conceptual Semantic Search",
+				ReadOnlyHint:    true,
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  true,
+				OpenWorldHint:   boolPtr(false),
+			},
+		}, semanticSearchLexiconHandler)
+	}
 
 	if os.Getenv("ELVISH_TTS_URL") != "" {
 		mcp.AddTool(server, &mcp.Tool{
@@ -1658,6 +1855,8 @@ func main() {
 	} else {
 		logger.Info("loaded Eldamo search index", "words", len(lexiconIndex.Words))
 	}
+
+	initVectorSearch()
 
 	server := createMCPServer()
 

@@ -18,6 +18,8 @@ remote-test/
 
 # Generated data artifacts (Go embed requires this local file at build-time, but it is excluded from Git to prevent repository bloat)
 data/eldamo.jsonl
+data/eldamo-vectors.bin.gz
+data/eldamo-vectors.bin.gz.sha256
 
 # Compiled binaries
 eldamoapi

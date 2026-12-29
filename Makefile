@@ -7,7 +7,7 @@ BIN_DIR=bin
 BINARY_PATH=$(BIN_DIR)/$(BINARY_NAME)
 ADMIN_PATH=$(BIN_DIR)/$(ADMIN_NAME)
 
-.PHONY: all build run test clean generate eval-models help
+.PHONY: all build run test clean generate eval-models export-vectors help
 
 all: generate test build
 
@@ -60,6 +60,10 @@ check-eldamo:
 EVAL_MATRIX ?= gemini-3.5-flash-lite,gemini-4-hydrogen:MINIMAL,gemini-helium:AUTO
 eval-models:
 	@go run ./cmd/eldamo-evaluate --matrix "$(EVAL_MATRIX)"
+
+## export-vectors: Export Candir's 768d int8 ELDV v1 vector sidecar from ../eldamo-app/dist/eldamo.db
+export-vectors:
+	@./scripts/export-vectors.sh
 
 ## clean: Clean compiled binaries and local test artifacts
 clean:
