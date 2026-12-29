@@ -105,7 +105,7 @@ func TestRenderLustrousDOT_SemanticInvariants(t *testing.T) {
 	}
 }
 
-func TestBuildEtymologyGraph_TypedElementEdgesAndDashedDOT(t *testing.T) {
+func TestBuildEtymologyGraph_TypedElementEdgesAndMithlondDOT(t *testing.T) {
 	sample := []byte(`{"id":"1","word":"PEL","language":"p","speech":"root","gloss":"fence"}
 {"id":"2","word":"pêl","language":"s","speech":"n","gloss":"fenced field","derivs":["PEL"],"deriv_ids":["1"]}
 {"id":"3","word":"dôr","language":"s","speech":"n","gloss":"land"}
@@ -135,12 +135,17 @@ func TestBuildEtymologyGraph_TypedElementEdgesAndDashedDOT(t *testing.T) {
 	dot := g.RenderLustrousDOT("Pelennor · lineage")
 	for _, want := range []string{
 		`w_1 -> w_2 [class="cat-emerald"];`,
-		`w_2 -> w_4 [class="cat-emerald", style="dashed"];`,
-		`w_3 -> w_4 [class="cat-emerald", style="dashed"];`,
-		`k3 -> k4 [style="dashed", label="compound element"];`,
+		`w_2 -> w_4 [class="invoke cat-emerald"];`,
+		`w_3 -> w_4 [class="invoke cat-emerald"];`,
+		`k2 -> k3 [style=invis];`,
+		`k3 -> k4 [label="compound element", class="invoke"];`,
+		`{rank=same; k1; k2; k3; k4;}`,
 	} {
 		if !strings.Contains(dot, want) {
 			t.Errorf("expected DOT to contain %q, got:\n%s", want, dot)
 		}
+	}
+	if strings.Contains(dot, `style="dashed"`) {
+		t.Errorf("Mithlond DOT element edges must use class=\"invoke\" rather than inline style=\"dashed\":\n%s", dot)
 	}
 }
