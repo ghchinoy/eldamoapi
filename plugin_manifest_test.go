@@ -253,6 +253,8 @@ func TestEmbeddedSkills_NonEmpty(t *testing.T) {
 		"neologism-review",
 		"tolkien-name-generator",
 		"etymology-diagram",
+		"sound-law-trace",
+		"semantic-field-mapper",
 	}
 	if got := len(reg.Skills()); got != len(wantSkills) {
 		t.Fatalf("reg.Skills() count = %d, want %d", got, len(wantSkills))

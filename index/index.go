@@ -13,35 +13,45 @@ import (
 	"unicode/utf8"
 )
 
+// Inflection represents an attested inflected form extracted from Eldamo's
+// <ref><inflect form="..." variant="..."/></ref> metadata.
+type Inflection struct {
+	Form    string `json:"form"`
+	Word    string `json:"word"`
+	Source  string `json:"source,omitempty"`
+	Variant string `json:"variant,omitempty"`
+}
+
 // FlatWord represents a preprocessed Eldamo entry
 type FlatWord struct {
-	ID           string   `json:"id"`
-	Word         string   `json:"word"`
-	Language     string   `json:"language"`
-	Speech       string   `json:"speech"`
-	Gloss        string   `json:"gloss,omitempty"`
-	NGloss       string   `json:"ngloss,omitempty"`
-	Orthography  string   `json:"orthography,omitempty"`
-	Stem         string   `json:"stem,omitempty"`
-	Tengwar      string   `json:"tengwar,omitempty"`
-	Category     string   `json:"category,omitempty"`
-	Created      string   `json:"created,omitempty"`
-	From         string   `json:"from,omitempty"`
-	Mark         string   `json:"mark,omitempty"`
-	NeoVersion   string   `json:"neo_version,omitempty"`
-	Order        int      `json:"order,omitempty"`
-	PhoneCol     int      `json:"phone_col,omitempty"`
-	PhoneRow     int      `json:"phone_row,omitempty"`
-	Rule         string   `json:"rule,omitempty"`
-	Vetted       string   `json:"vetted,omitempty"`
-	Notes        string   `json:"notes,omitempty"`
-	NotesCleaned string   `json:"notes_cleaned,omitempty"`
-	Refs         []string `json:"refs,omitempty"`
-	Derivs       []string `json:"derivs,omitempty"`
-	DerivIDs     []string `json:"deriv_ids,omitempty"`
-	Elements     []string `json:"elements,omitempty"`
-	ElementIDs   []string `json:"element_ids,omitempty"`
-	Precursors   []string `json:"precursors,omitempty"`
+	ID           string       `json:"id"`
+	Word         string       `json:"word"`
+	Language     string       `json:"language"`
+	Speech       string       `json:"speech"`
+	Gloss        string       `json:"gloss,omitempty"`
+	NGloss       string       `json:"ngloss,omitempty"`
+	Orthography  string       `json:"orthography,omitempty"`
+	Stem         string       `json:"stem,omitempty"`
+	Tengwar      string       `json:"tengwar,omitempty"`
+	Category     string       `json:"category,omitempty"`
+	Created      string       `json:"created,omitempty"`
+	From         string       `json:"from,omitempty"`
+	Mark         string       `json:"mark,omitempty"`
+	NeoVersion   string       `json:"neo_version,omitempty"`
+	Order        int          `json:"order,omitempty"`
+	PhoneCol     int          `json:"phone_col,omitempty"`
+	PhoneRow     int          `json:"phone_row,omitempty"`
+	Rule         string       `json:"rule,omitempty"`
+	Vetted       string       `json:"vetted,omitempty"`
+	Notes        string       `json:"notes,omitempty"`
+	NotesCleaned string       `json:"notes_cleaned,omitempty"`
+	Refs         []string     `json:"refs,omitempty"`
+	Derivs       []string     `json:"derivs,omitempty"`
+	DerivIDs     []string     `json:"deriv_ids,omitempty"`
+	Elements     []string     `json:"elements,omitempty"`
+	ElementIDs   []string     `json:"element_ids,omitempty"`
+	Precursors   []string     `json:"precursors,omitempty"`
+	Inflections  []Inflection `json:"inflections,omitempty"`
 }
 
 // TrieNode represents a single node in the prefix tree

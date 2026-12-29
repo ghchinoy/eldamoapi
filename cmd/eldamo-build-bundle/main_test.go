@@ -18,6 +18,12 @@ const sampleEldamoXML = `<?xml version="1.0" encoding="UTF-8"?>
   </word>
   <word l="s" v="pêl" speech="n" gloss="fenced field" page-id="210">
     <deriv l="p" v="PEL"/>
+    <ref v="pîl" source="PE17/100.002">
+      <inflect form="plural"/>
+    </ref>
+    <ref v="pîl" source="PE17/100.003">
+      <inflect form="plural"/>
+    </ref>
   </word>
   <word l="s" v="dôr" speech="n" gloss="land" page-id="211"/>
   <word l="s" v="Pelennor" speech="place-name" gloss="Fenced Land" page-id="220">
@@ -78,5 +84,11 @@ func TestConvertWords_StructuredEdgesAndPrecursorShield(t *testing.T) {
 	}
 	if !slices.Contains(calar.Precursors, "g. dant") {
 		t.Errorf("S. calar Precursors = %v, want [g. dant]", calar.Precursors)
+	}
+
+	// 4. Attested <ref><inflect> forms extracted and deduplicated cleanly.
+	pel := flat[byID["210"]]
+	if len(pel.Inflections) != 1 || pel.Inflections[0].Form != "plural" || pel.Inflections[0].Word != "pîl" {
+		t.Errorf("S. pêl Inflections = %+v, want 1 deduplicated plural pîl", pel.Inflections)
 	}
 }

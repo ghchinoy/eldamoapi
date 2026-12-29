@@ -55,10 +55,18 @@ type xmlWord struct {
 }
 
 type xmlRef struct {
-	V        string    `xml:"v,attr"`
-	Source   string    `xml:"source,attr"`
-	Derivs   []xmlLink `xml:"deriv"`
-	Elements []xmlLink `xml:"element"`
+	V        string       `xml:"v,attr"`
+	Source   string       `xml:"source,attr"`
+	Derivs   []xmlLink    `xml:"deriv"`
+	Elements []xmlLink    `xml:"element"`
+	Inflects []xmlInflect `xml:"inflect"`
+}
+
+type xmlInflect struct {
+	Form    string `xml:"form,attr"`
+	Variant string `xml:"variant,attr"`
+	V       string `xml:"v,attr"`
+	Source  string `xml:"source,attr"`
 }
 
 type xmlLink struct {
@@ -339,8 +347,13 @@ func convertWords(words []xmlWord) []index.FlatWord {
 			}
 		}
 
-		// 3. Nested <ref><deriv source="..."/> and <ref><element source="..."/>
+		// 3. Nested <ref><deriv source="..."/>, <ref><element source="..."/>, and <ref><inflect form="..."/>
 		//    (strictly within this word's own <ref> tags; nested precursor <word>s remain shielded).
+		type inflectKey struct {
+			form string
+			word string
+		}
+		seenInflects := make(map[inflectKey]bool)
 		for _, ref := range xw.Refs {
 			for _, rd := range ref.Derivs {
 				aid := ri.resolveRefSource(rd.Source, xw.PageID)
@@ -363,6 +376,24 @@ func convertWords(words []xmlWord) []index.FlatWord {
 					flat.ElementIDs = appendUniqueStr(flat.ElementIDs, aid)
 					flat.Elements = appendUniqueStr(flat.Elements, ri.formatLabel(aid, re.L, re.V))
 				}
+			}
+			for _, inf := range ref.Inflects {
+				form := strings.TrimSpace(inf.Form)
+				word := strings.TrimSpace(ref.V)
+				if form == "" || form == "?" || word == "" {
+					continue
+				}
+				k := inflectKey{form: strings.ToLower(form), word: strings.ToLower(word)}
+				if seenInflects[k] {
+					continue
+				}
+				seenInflects[k] = true
+				flat.Inflections = append(flat.Inflections, index.Inflection{
+					Form:    form,
+					Word:    word,
+					Source:  strings.TrimSpace(ref.Source),
+					Variant: strings.TrimSpace(inf.Variant),
+				})
 			}
 		}
 

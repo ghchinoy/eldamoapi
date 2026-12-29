@@ -143,8 +143,8 @@ func TestIntegrationServer(t *testing.T) {
 		t.Fatalf("Failed to list resources: %v", err)
 	}
 	// 2 eldamo:// static resources + 7 embedded skill:// files (5 SKILL.md + mithlond.gvpr + render.sh).
-	if len(resourcesResult.Resources) != 9 {
-		t.Errorf("cs.ListResources() count = %d, want 9 (2 eldamo:// + 7 skill://)", len(resourcesResult.Resources))
+	if len(resourcesResult.Resources) != 11 {
+		t.Errorf("cs.ListResources() count = %d, want 11 (2 eldamo:// + 9 skill://)", len(resourcesResult.Resources))
 	}
 	readCardRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "eldamo://agent-card"})
 	if err != nil {
@@ -1004,8 +1004,8 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 			listRes["ttlMs"], listRes["cacheScope"], eldamoResourceCacheTTLMs)
 	}
 	skillList := listRes["skills"].([]any)
-	if len(skillList) != 5 {
-		t.Fatalf("skills/list count = %d, want 5", len(skillList))
+	if len(skillList) != 7 {
+		t.Fatalf("skills/list count = %d, want 7", len(skillList))
 	}
 
 	// 2b. Regression (mcpkit v0.2.4): skills/list omitting "params" must not panic
@@ -1044,8 +1044,8 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 		t.Fatalf("unmarshal bare skills/list (%q) failed: %v", bareBuf.String(), err)
 	}
 	bareRes := requireResult("skills/list(bare)", bareOut)
-	if got := len(bareRes["skills"].([]any)); got != 5 {
-		t.Fatalf("skills/list(bare) count = %d, want 5", got)
+	if got := len(bareRes["skills"].([]any)); got != 7 {
+		t.Fatalf("skills/list(bare) count = %d, want 7", got)
 	}
 
 	// 3. skills/get returns skill://etymology-diagram/SKILL.md and -32602 for unknown URI.
@@ -2118,6 +2118,38 @@ func TestBatchC_CheckPhonotactics_IPAOnly_AndCommaLanguageSchema(t *testing.T) {
 		})
 		if err503 == nil || !strings.Contains(err503.Error(), "ipa_only=true") {
 			t.Errorf("expected 503 error to include ipa_only=true hint, got %v", err503)
+		}
+	})
+
+	t.Run("get_morphological_paradigm returns attested inflections and deterministic forms", func(t *testing.T) {
+		res, p, err := getMorphologicalParadigmHandler(t.Context(), nil, GetMorphologicalParadigmArgs{
+			ID: "1507132685", // S. cair
+		})
+		if err != nil || p == nil || res.IsError {
+			t.Fatalf("getMorphologicalParadigmHandler(cair) failed: res=%+v err=%v", res, err)
+		}
+		if !p.Found || p.TotalAttested < 2 {
+			t.Errorf("expected attested inflections for S. cair, got %+v", p)
+		}
+		txt := res.Content[0].(*mcp.TextContent).Text
+		for _, want := range []string{"cîr", "ciriath", "gair"} {
+			if !strings.Contains(txt, want) {
+				t.Errorf("paradigm text missing %q:\n%s", want, txt)
+			}
+		}
+
+		// Candidate coinage with oblique stem.
+		candRes, candP, err := getMorphologicalParadigmHandler(t.Context(), nil, GetMorphologicalParadigmArgs{
+			Word:     "reston",
+			Language: "q",
+			Speech:   "n",
+			Stem:     "restond-",
+		})
+		if err != nil || candP == nil || candRes.IsError {
+			t.Fatalf("getMorphologicalParadigmHandler(reston) failed: res=%+v err=%v", candRes, err)
+		}
+		if !strings.Contains(candRes.Content[0].(*mcp.TextContent).Text, "restondi") {
+			t.Errorf("expected restondi in candidate paradigm text:\n%s", candRes.Content[0].(*mcp.TextContent).Text)
 		}
 	})
 }

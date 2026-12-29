@@ -178,6 +178,14 @@ type CheckPhonotacticsArgs struct {
 	Elements []string `json:"elements,omitempty" jsonschema:"Optional list of constituent Eldamo page-IDs or headwords (e.g., ['cair', 'dant'] or ['1507132685', '1731569362']) to enable compound boundary, Sindarin lenition/nasal-block, vowel-shortening, and verb-gerund checks."`
 }
 
+type GetMorphologicalParadigmArgs struct {
+	ID       string `json:"id,omitempty" jsonschema:"Optional Eldamo page-ID of an attested word (e.g., '1507132685' for S. cair, '610050725' for Q. rac-, '3118961593' for MQ. andon, '3636684693' for NS. rag-)."`
+	Word     string `json:"word,omitempty" jsonschema:"Optional headword or unattested candidate coinage when 'id' is omitted (e.g., 'reston')."`
+	Language string `json:"language,omitempty" jsonschema:"Target language ('q'/'nq'/'quenya' or 's'/'ns'/'sindarin'); required when 'word' is an unattested coinage."`
+	Speech   string `json:"speech,omitempty" jsonschema:"Optional part-of-speech hint for unattested coinages ('n'/'noun' or 'vb'/'verb'; inferred from trailing '-' when omitted)."`
+	Stem     string `json:"stem,omitempty" jsonschema:"Optional explicit oblique stem override for nouns (e.g., 'restond-' for candidate 'reston' -> plural 'restondi')."`
+}
+
 type RenderElvishAudioArgs struct {
 	Text     string  `json:"text" jsonschema:"The Elvish word or phrase to pronounce."`
 	Voice    string  `json:"voice,omitempty" jsonschema:"Optional voice identifier. Recommended: 'ef_dora' (default, pure monophthongs & crisp alveolar tap), 'if_sara' (Sindarin/verse), 'bf_emma' (British RP), 'em_alex', 'im_nicola', 'ff_siwis' (legacy 'sarah', 'bella', 'adam' also supported)."`
@@ -1456,6 +1464,75 @@ func checkPhonotacticsHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	}, report, nil
 }
 
+func getMorphologicalParadigmHandler(ctx context.Context, req *mcp.CallToolRequest, args GetMorphologicalParadigmArgs) (*mcp.CallToolResult, *phonology.MorphologicalParadigm, error) {
+	log.Printf("[Tool Call] get_morphological_paradigm: id=%q, word=%q, language=%q, speech=%q, stem=%q",
+		args.ID, args.Word, args.Language, args.Speech, args.Stem)
+	p, err := phonology.BuildParadigm(lexiconIndex, phonology.ParadigmOptions{
+		ID:       args.ID,
+		Word:     args.Word,
+		Language: args.Language,
+		Speech:   args.Speech,
+		Stem:     args.Stem,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	var sb strings.Builder
+	if p.Found {
+		fmt.Fprintf(&sb, "Morphological paradigm for [%s] %s (%s, %s)", p.ID, p.Word, p.Language, p.Speech)
+	} else {
+		fmt.Fprintf(&sb, "Morphological paradigm for candidate %q (%s, %s)", p.Word, p.Language, p.Speech)
+	}
+	if p.Stem != "" {
+		fmt.Fprintf(&sb, " | stem: %s", p.Stem)
+	}
+	if p.VerbClass != "" {
+		fmt.Fprintf(&sb, " | verb_class: %s", p.VerbClass)
+	}
+	sb.WriteByte('\n')
+
+	if len(p.PredictedForms) > 0 {
+		sb.WriteString("\nKey paradigm forms:\n")
+		for _, pf := range p.PredictedForms {
+			fmt.Fprintf(&sb, "- %s: %s (%s)\n", pf.Form, pf.Value, pf.Rule)
+		}
+	}
+	if len(p.AttestedInflections) > 0 {
+		maxAtt := len(p.AttestedInflections)
+		if isStructuredFirstClient(req) && maxAtt > 8 {
+			maxAtt = 8
+		}
+		fmt.Fprintf(&sb, "\nAttested Eldamo inflections (%d total, showing %d):\n", p.TotalAttested, maxAtt)
+		for _, inf := range p.AttestedInflections[:maxAtt] {
+			if inf.Source != "" {
+				fmt.Fprintf(&sb, "- %s: %s [%s]\n", inf.Form, inf.Word, inf.Source)
+			} else {
+				fmt.Fprintf(&sb, "- %s: %s\n", inf.Form, inf.Word)
+			}
+		}
+		if maxAtt < len(p.AttestedInflections) {
+			fmt.Fprintf(&sb, "… plus %d more attested inflections in structuredContent.attested_inflections.\n", len(p.AttestedInflections)-maxAtt)
+		}
+	}
+	for _, g := range p.Guidance {
+		fmt.Fprintf(&sb, "\nNote: %s\n", g)
+	}
+
+	log.Printf("[Tool Result] get_morphological_paradigm: word=%q found=%v verb_class=%q attested=%d predicted=%d",
+		p.Word, p.Found, p.VerbClass, p.TotalAttested, len(p.PredictedForms))
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, p, nil
+}
+
 func getDerivationsHandler(ctx context.Context, req *mcp.CallToolRequest, args GetDerivationsArgs) (*mcp.CallToolResult, *GetDerivationsResult, error) {
 	id := strings.TrimSpace(args.ID)
 	log.Printf("[Tool Call] get_derivations: id=%q, direction=%q", id, args.Direction)
@@ -1944,6 +2021,17 @@ func buildCheckPhonotacticsInputSchema() *jsonschema.Schema {
 	return s
 }
 
+func buildGetMorphologicalParadigmInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[GetMorphologicalParadigmArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if prop := s.Properties["language"]; prop != nil {
+		prop.Enum = []any{"q", "nq", "quenya", "s", "ns", "sindarin"}
+	}
+	return s
+}
+
 func buildGetDerivationsInputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[GetDerivationsArgs](nil)
 	if err != nil {
@@ -2115,6 +2203,21 @@ func createMCPServer() *mcp.Server {
 			OpenWorldHint:   boolPtr(false),
 		},
 	}, checkPhonotacticsHandler)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_morphological_paradigm",
+		Title:       "Morphological Paradigm",
+		Description: "Returns attested Eldamo inflections and oblique stems alongside deterministic Quenya & Sindarin paradigm forms (noun plurals, class plurals, duals, genitives, Sindarin soft mutation, and primary vs derived verb gerunds/participles) for an Eldamo page-ID or hypothetical candidate coinage.",
+		InputSchema: buildGetMorphologicalParadigmInputSchema(),
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Morphological Paradigm",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, getMorphologicalParadigmHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_derivations",
