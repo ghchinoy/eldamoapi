@@ -128,10 +128,10 @@ func localLLMHTTPClient() *http.Client {
 					return nil, fmt.Errorf("no addresses found for host: %s", host)
 				}
 				// Try each resolved IP in order (e.g. "localhost" commonly
-				// resolves to both ::1 and 127.0.0.1, but local LLM servers
-				// like llama-server/mlx_lm.server often bind IPv4-only) —
-				// mirrors Go's default Happy-Eyeballs-ish dial fallback,
-				// which the single-IP dial in SafeHTTPClient() lacks.
+				// resolves to both ::1 and 127.0.0.1, while local LLM servers
+				// like llama-server/mlx_lm.server often bind IPv4-only).
+				// Kept separate from netsec.SafeHTTPClient() because local LLM
+				// endpoints intentionally permit loopback and private LAN IPs.
 				dialer := net.Dialer{Timeout: 5 * time.Second}
 				var lastErr error
 				for _, ip := range ips {
