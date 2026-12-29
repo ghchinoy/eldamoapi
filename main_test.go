@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1853,6 +1854,99 @@ func TestSemanticSearchLexicon_ConditionalAndHandler(t *testing.T) {
 		}
 		if !hOut.Hybrid || hOut.Count == 0 || hOut.Matches[0].ID != "1319998893" {
 			t.Errorf("unexpected hybrid semantic output: hybrid=%v count=%d first=%+v", hOut.Hybrid, hOut.Count, hOut.Matches[0])
+		}
+	})
+}
+
+func TestBatchB_CognatesBatchDetailsAndPhoneticRules(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	t.Run("get_cognates finds S. cair for Q. cirya¹", func(t *testing.T) {
+		res, out, err := getCognatesHandler(t.Context(), nil, GetCognatesArgs{
+			ID:       "2977430193", // Q. cirya¹
+			Language: "s",
+		})
+		if err != nil || out == nil || res.IsError {
+			t.Fatalf("getCognatesHandler failed: res=%+v err=%v", res, err)
+		}
+		if !out.Found || out.Total == 0 {
+			t.Fatalf("expected cognates for Q. cirya¹, got %+v", out)
+		}
+		foundCair := false
+		for _, g := range out.Groups {
+			for _, e := range g.Entries {
+				if e.ID == "1507132685" {
+					foundCair = true
+				}
+			}
+		}
+		if !foundCair {
+			t.Errorf("get_cognates(Q. cirya¹, s) did not include S. cair (1507132685)")
+		}
+	})
+
+	t.Run("batch_get_word_details supports fields mask, missing IDs, and max-20 cap", func(t *testing.T) {
+		res, out, err := batchGetWordDetailsHandler(t.Context(), nil, BatchGetWordDetailsArgs{
+			IDs:    []string{"1006418195", "162356279", "does-not-exist", "1006418195"},
+			Fields: []string{"word", "language", "gloss", "elements"},
+		})
+		if err != nil || out == nil || res.IsError {
+			t.Fatalf("batchGetWordDetailsHandler failed: res=%+v err=%v", res, err)
+		}
+		if out.Requested != 3 || out.FoundCount != 2 || len(out.MissingIDs) != 1 || out.MissingIDs[0] != "does-not-exist" {
+			t.Fatalf("unexpected batch counts: %+v", out)
+		}
+		if _, hasNotes := out.Words[0]["notes_cleaned"]; hasNotes {
+			t.Error("fields mask should have omitted notes_cleaned")
+		}
+		if out.Words[0]["id"] != "1006418195" || out.Words[0]["word"] != "Cemendur" {
+			t.Errorf("unexpected masked entry[0]: %+v", out.Words[0])
+		}
+
+		// Invalid field rejected cleanly.
+		badField, _, err := batchGetWordDetailsHandler(t.Context(), nil, BatchGetWordDetailsArgs{
+			IDs:    []string{"1006418195"},
+			Fields: []string{"nonexistent_field"},
+		})
+		if err != nil || !badField.IsError {
+			t.Errorf("expected IsError=true for invalid field mask")
+		}
+
+		// > 20 IDs rejected cleanly.
+		many := make([]string, 21)
+		for i := range many {
+			many[i] = fmt.Sprintf("id-%d", i)
+		}
+		tooMany, _, err := batchGetWordDetailsHandler(t.Context(), nil, BatchGetWordDetailsArgs{IDs: many})
+		if err != nil || !tooMany.IsError {
+			t.Errorf("expected IsError=true for >20 IDs")
+		}
+	})
+
+	t.Run("search_phonetic_rules resolves sr->ss and rejects invalid context", func(t *testing.T) {
+		res, out, err := searchPhoneticRulesHandler(t.Context(), nil, SearchPhoneticRulesArgs{
+			From: "sr",
+			To:   "ss",
+		})
+		if err != nil || out == nil || res.IsError {
+			t.Fatalf("searchPhoneticRulesHandler failed: res=%+v err=%v", res, err)
+		}
+		if out.Count == 0 || out.Rules[0].ID != "1606156545" {
+			t.Errorf("expected aq [sr] became [ss] (1606156545) first, got %+v", out.Rules)
+		}
+
+		badCtx, _, err := searchPhoneticRulesHandler(t.Context(), nil, SearchPhoneticRulesArgs{Context: "invalid"})
+		if err != nil || !badCtx.IsError {
+			t.Errorf("expected IsError=true for invalid context")
 		}
 	})
 }

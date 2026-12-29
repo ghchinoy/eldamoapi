@@ -93,6 +93,67 @@ type GetWordDetailsArgs struct {
 	ID string `json:"id" jsonschema:"The unique page-id of the word (e.g., '218765')"`
 }
 
+const maxBatchWordDetails = 20
+
+type BatchGetWordDetailsArgs struct {
+	IDs    []string `json:"ids" jsonschema:"List of 1 to 20 unique Eldamo page-IDs to fetch in a single call (e.g., ['1006418195', '162356279'])."`
+	Fields []string `json:"fields,omitempty" jsonschema:"Optional projection mask limiting returned fields per entry (always includes 'id'; allowed: word, language, speech, gloss, ngloss, orthography, stem, tengwar, category, created, from, mark, neo_version, order, phone_col, phone_row, rule, vetted, notes, notes_cleaned, refs, derivs, elements, precursors). Omit to return full WordDetail objects."`
+}
+
+type BatchGetWordDetailsResult struct {
+	Requested  int              `json:"requested"`
+	FoundCount int              `json:"found_count"`
+	MissingIDs []string         `json:"missing_ids,omitempty"`
+	Words      []map[string]any `json:"words"`
+}
+
+type GetCognatesArgs struct {
+	ID             string `json:"id" jsonschema:"The unique Eldamo page-ID of the word to find cross-branch cognates for (e.g., '2977430193' for Q. cirya¹)."`
+	Language       string `json:"language,omitempty" jsonschema:"Optional Eldamo language filter for returned cognates (e.g., 's', 's,ns', 'q,nq', 't', 'ad'). Omit to group reflexes across all languages."`
+	IncludeNeo     bool   `json:"include_neo,omitempty" jsonschema:"When true, expands classical language filters to include Neo-Elvish counterparts ('q'->'q,nq', 's'->'s,ns', 'p'->'p,np')."`
+	MaxPerLanguage int    `json:"max_per_language,omitempty" jsonschema:"Maximum sibling reflexes to return per language group (default 8, max 20)."`
+}
+
+type CognateGroupSummary struct {
+	Language string                 `json:"language"`
+	Entries  []*LexiconEntrySummary `json:"entries"`
+}
+
+type GetCognatesResult struct {
+	Found           bool                   `json:"found"`
+	Word            *LexiconEntrySummary   `json:"word,omitempty"`
+	SharedAncestors []*LexiconEntrySummary `json:"shared_ancestors,omitempty"`
+	Groups          []CognateGroupSummary  `json:"groups"`
+	Total           int                    `json:"total"`
+}
+
+type SearchPhoneticRulesArgs struct {
+	From       string `json:"from,omitempty" jsonschema:"Optional source sound or cluster pattern (e.g., 'sr', 'nm', 'zm', 'V̄CC')."`
+	To         string `json:"to,omitempty" jsonschema:"Optional resulting sound or cluster pattern (e.g., 'ss', 'nw', 'mm', 'V̆CC')."`
+	Language   string `json:"language,omitempty" jsonschema:"Optional language filter (e.g., 'q,aq', 's,os', 'quenya', 'sindarin', 'ad')."`
+	IncludeNeo bool   `json:"include_neo,omitempty" jsonschema:"When true, expands classical language filters to include Neo-Elvish counterparts."`
+	Context    string `json:"context,omitempty" jsonschema:"Optional positional context filter: 'initial', 'medial', 'final', or 'cluster'."`
+	Query      string `json:"query,omitempty" jsonschema:"Optional free-text keyword filter across rule titles and notes (e.g., 'shortened', 'lenition', 'apocope')."`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum number of matching phonetic rules to return (default 20, max 50)."`
+}
+
+type PhoneticRuleSummary struct {
+	ID       string `json:"id"`
+	Word     string `json:"word"`
+	Language string `json:"language"`
+	From     string `json:"from,omitempty"`
+	Rule     string `json:"rule,omitempty"`
+	PhoneCol int    `json:"phone_col,omitempty"`
+	PhoneRow int    `json:"phone_row,omitempty"`
+	Excerpt  string `json:"excerpt,omitempty"`
+}
+
+type SearchPhoneticRulesResult struct {
+	Total int                    `json:"total"`
+	Count int                    `json:"count"`
+	Rules []*PhoneticRuleSummary `json:"rules"`
+}
+
 type GetDerivationsArgs struct {
 	ID        string `json:"id" jsonschema:"The unique page-id of the word (e.g., '218765')"`
 	Direction string `json:"direction,omitempty" jsonschema:"The direction of derivation: 'ancestors' (what this word was derived from) or 'descendants' (what words were derived from this word). Defaults to 'descendants'."`
@@ -867,6 +928,390 @@ func getWordDetailsHandler(ctx context.Context, req *mcp.CallToolRequest, args G
 	}, out, nil
 }
 
+var allowedWordDetailFields = map[string]bool{
+	"id": true, "word": true, "language": true, "speech": true,
+	"gloss": true, "ngloss": true, "orthography": true, "stem": true,
+	"tengwar": true, "category": true, "created": true, "from": true,
+	"mark": true, "neo_version": true, "order": true, "phone_col": true,
+	"phone_row": true, "rule": true, "vetted": true, "notes": true,
+	"notes_cleaned": true, "refs": true, "derivs": true, "elements": true,
+	"precursors": true,
+}
+
+func wordDetailToMap(d *WordDetail, fields []string) map[string]any {
+	full := make(map[string]any, 16)
+	full["id"] = d.ID
+	full["word"] = d.Word
+	full["language"] = d.Language
+	full["speech"] = d.Speech
+	if d.Gloss != "" {
+		full["gloss"] = d.Gloss
+	}
+	if d.NGloss != "" {
+		full["ngloss"] = d.NGloss
+	}
+	if d.Orthography != "" {
+		full["orthography"] = d.Orthography
+	}
+	if d.Stem != "" {
+		full["stem"] = d.Stem
+	}
+	if d.Tengwar != "" {
+		full["tengwar"] = d.Tengwar
+	}
+	if d.Category != "" {
+		full["category"] = d.Category
+	}
+	if d.Created != "" {
+		full["created"] = d.Created
+	}
+	if d.From != "" {
+		full["from"] = d.From
+	}
+	if d.Mark != "" {
+		full["mark"] = d.Mark
+	}
+	if d.NeoVersion != "" {
+		full["neo_version"] = d.NeoVersion
+	}
+	if d.Order != 0 {
+		full["order"] = d.Order
+	}
+	if d.PhoneCol != 0 {
+		full["phone_col"] = d.PhoneCol
+	}
+	if d.PhoneRow != 0 {
+		full["phone_row"] = d.PhoneRow
+	}
+	if d.Rule != "" {
+		full["rule"] = d.Rule
+	}
+	if d.Vetted != "" {
+		full["vetted"] = d.Vetted
+	}
+	if d.Notes != "" {
+		full["notes"] = d.Notes
+	}
+	if d.NotesCleaned != "" {
+		full["notes_cleaned"] = d.NotesCleaned
+	}
+	if len(d.Refs) > 0 {
+		full["refs"] = d.Refs
+	}
+	if len(d.Derivs) > 0 {
+		full["derivs"] = d.Derivs
+	}
+	if len(d.Elements) > 0 {
+		full["elements"] = d.Elements
+	}
+	if len(d.Precursors) > 0 {
+		full["precursors"] = d.Precursors
+	}
+
+	if len(fields) == 0 {
+		return full
+	}
+	projected := map[string]any{"id": d.ID}
+	for _, f := range fields {
+		if v, ok := full[f]; ok {
+			projected[f] = v
+		}
+	}
+	return projected
+}
+
+func batchGetWordDetailsHandler(ctx context.Context, req *mcp.CallToolRequest, args BatchGetWordDetailsArgs) (*mcp.CallToolResult, *BatchGetWordDetailsResult, error) {
+	seen := make(map[string]bool, len(args.IDs))
+	ids := make([]string, 0, len(args.IDs))
+	for _, raw := range args.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+
+	log.Printf("[Tool Call] batch_get_word_details: count=%d, fields=%v", len(ids), args.Fields)
+	if len(ids) == 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: ids must contain at least one Eldamo page-ID"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	if len(ids) > maxBatchWordDetails {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: too many ids (%d); maximum per call is %d", len(ids), maxBatchWordDetails)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	var normFields []string
+	var invalidFields []string
+	for _, raw := range args.Fields {
+		f := strings.ToLower(strings.TrimSpace(raw))
+		if f == "" {
+			continue
+		}
+		if !allowedWordDetailFields[f] {
+			invalidFields = append(invalidFields, raw)
+			continue
+		}
+		normFields = append(normFields, f)
+	}
+	if len(invalidFields) > 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown field(s) %q. Allowed fields: id, word, language, speech, gloss, ngloss, orthography, stem, tengwar, category, created, from, mark, neo_version, order, phone_col, phone_row, rule, vetted, notes, notes_cleaned, refs, derivs, elements, precursors.", strings.Join(invalidFields, ", "))},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	words := make([]map[string]any, 0, len(ids))
+	var missing []string
+	var summaries []*LexiconEntrySummary
+	for _, id := range ids {
+		w, found := lexiconIndex.GetWord(id)
+		if !found {
+			missing = append(missing, id)
+			continue
+		}
+		detail := wordDetailFromFlat(w)
+		words = append(words, wordDetailToMap(detail, normFields))
+		summaries = append(summaries, summarizeWord(w))
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Fetched %d/%d word details", len(words), len(ids))
+	if len(normFields) > 0 {
+		fmt.Fprintf(&sb, " (fields: %s)", strings.Join(normFields, ", "))
+	}
+	if len(missing) > 0 {
+		fmt.Fprintf(&sb, "; missing IDs: %s", strings.Join(missing, ", "))
+	}
+	sb.WriteString(":\n")
+
+	previewCount := len(summaries)
+	if isStructuredFirstClient(req) && previewCount > 8 {
+		previewCount = 8
+	}
+	for _, s := range summaries[:previewCount] {
+		sb.WriteString(formatSummaryLine(s))
+		sb.WriteByte('\n')
+	}
+	if previewCount < len(summaries) {
+		fmt.Fprintf(&sb, "… plus %d more entries in structuredContent.words.\n", len(summaries)-previewCount)
+	}
+	if isStructuredFirstClient(req) {
+		sb.WriteString("Full requested fields are provided in structuredContent.words.")
+	} else {
+		showNotes := len(normFields) == 0
+		for _, f := range normFields {
+			if f == "notes_cleaned" || f == "notes" {
+				showNotes = true
+				break
+			}
+		}
+		if showNotes {
+			for _, wm := range words {
+				if nc, ok := wm["notes_cleaned"].(string); ok && nc != "" {
+					fmt.Fprintf(&sb, "\n[%v] %v: %s\n", wm["id"], wm["word"], nc)
+				}
+			}
+		}
+	}
+
+	log.Printf("[Tool Result] batch_get_word_details: found %d/%d (missing=%d)", len(words), len(ids), len(missing))
+	out := &BatchGetWordDetailsResult{
+		Requested:  len(ids),
+		FoundCount: len(words),
+		MissingIDs: missing,
+		Words:      words,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, out, nil
+}
+
+func getCognatesHandler(ctx context.Context, req *mcp.CallToolRequest, args GetCognatesArgs) (*mcp.CallToolResult, *GetCognatesResult, error) {
+	id := strings.TrimSpace(args.ID)
+	resolvedLangs, unknownLangs := lexiconIndex.ResolveLanguages(args.Language, args.IncludeNeo)
+	log.Printf("[Tool Call] get_cognates: id=%q, languages=%v, max_per_language=%d", id, resolvedLangs, args.MaxPerLanguage)
+
+	if id == "" {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "Error: id cannot be empty"},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+	if len(unknownLangs) > 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q.", strings.Join(unknownLangs, ", "))},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	lookup, found := lexiconIndex.GetCognates(id, resolvedLangs, args.MaxPerLanguage)
+	if !found {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Word with ID %q not found.", id)},
+			},
+		}, &GetCognatesResult{Found: false, Groups: []CognateGroupSummary{}}, nil
+	}
+
+	ancSummaries := summarizeWords(lookup.SharedAncestors)
+	groups := make([]CognateGroupSummary, len(lookup.Groups))
+	for i, g := range lookup.Groups {
+		groups[i] = CognateGroupSummary{
+			Language: g.Language,
+			Entries:  summarizeWords(g.Entries),
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Cognates for [%s] %s (%s, %s): %d sibling reflex(es) across %d language(s).\n",
+		lookup.Word.ID, lookup.Word.Word, lookup.Word.Language, lookup.Word.Speech, lookup.Total, len(groups))
+	if len(ancSummaries) > 0 {
+		var ancLabels []string
+		for _, a := range ancSummaries {
+			ancLabels = append(ancLabels, fmt.Sprintf("[%s] %s.%s", a.ID, a.Language, a.Word))
+		}
+		fmt.Fprintf(&sb, "Shared ancestors: %s\n", strings.Join(ancLabels, ", "))
+	}
+
+	shown := 0
+	maxTextItems := lookup.Total
+	if isStructuredFirstClient(req) && maxTextItems > 8 {
+		maxTextItems = 8
+	}
+	for _, g := range groups {
+		if shown >= maxTextItems {
+			break
+		}
+		for _, e := range g.Entries {
+			if shown >= maxTextItems {
+				break
+			}
+			sb.WriteString(formatSummaryLine(e))
+			sb.WriteByte('\n')
+			shown++
+		}
+	}
+	if shown < lookup.Total {
+		fmt.Fprintf(&sb, "… plus %d more cognates in structuredContent.groups.\n", lookup.Total-shown)
+	}
+
+	log.Printf("[Tool Result] get_cognates: id=%q ancestors=%d total=%d groups=%d", id, len(ancSummaries), lookup.Total, len(groups))
+	out := &GetCognatesResult{
+		Found:           true,
+		Word:            summarizeWord(lookup.Word),
+		SharedAncestors: ancSummaries,
+		Groups:          groups,
+		Total:           lookup.Total,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, out, nil
+}
+
+func searchPhoneticRulesHandler(ctx context.Context, req *mcp.CallToolRequest, args SearchPhoneticRulesArgs) (*mcp.CallToolResult, *SearchPhoneticRulesResult, error) {
+	resolvedLangs, unknownLangs := lexiconIndex.ResolveLanguages(args.Language, args.IncludeNeo)
+	log.Printf("[Tool Call] search_phonetic_rules: from=%q, to=%q, languages=%v, context=%q, query=%q",
+		args.From, args.To, resolvedLangs, args.Context, args.Query)
+
+	if len(unknownLangs) > 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: unknown language filter %q.", strings.Join(unknownLangs, ", "))},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	matches, total, err := lexiconIndex.SearchPhoneticRules(index.PhoneticRuleOptions{
+		From:      args.From,
+		To:        args.To,
+		Languages: resolvedLangs,
+		Context:   args.Context,
+		Query:     args.Query,
+		Limit:     args.Limit,
+	})
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	rules := make([]*PhoneticRuleSummary, len(matches))
+	for i, m := range matches {
+		rules[i] = &PhoneticRuleSummary{
+			ID:       m.Word.ID,
+			Word:     m.Word.Word,
+			Language: m.Word.Language,
+			From:     m.Word.From,
+			Rule:     m.Word.Rule,
+			PhoneCol: m.Word.PhoneCol,
+			PhoneRow: m.Word.PhoneRow,
+			Excerpt:  m.Excerpt,
+		}
+	}
+
+	if len(rules) == 0 {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "No phonetic rules matched the specified filters."},
+			},
+		}, &SearchPhoneticRulesResult{Total: 0, Count: 0, Rules: []*PhoneticRuleSummary{}}, nil
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Found %d phonetic rule(s) (showing %d):\n", total, len(rules))
+	previewCount := len(rules)
+	if isStructuredFirstClient(req) && previewCount > 8 {
+		previewCount = 8
+	}
+	for _, r := range rules[:previewCount] {
+		fmt.Fprintf(&sb, "- [%s] (%s) %s", r.ID, r.Language, r.Word)
+		if r.From != "" || r.Rule != "" {
+			fmt.Fprintf(&sb, "  [%s → %s]", r.From, r.Rule)
+		}
+		sb.WriteByte('\n')
+	}
+	if previewCount < len(rules) {
+		fmt.Fprintf(&sb, "… plus %d more rules in structuredContent.rules.\n", len(rules)-previewCount)
+	}
+	sb.WriteString("\nCall get_word_details(id) for full sound-law notes and manuscript citations.")
+
+	log.Printf("[Tool Result] search_phonetic_rules: total=%d returned=%d", total, len(rules))
+	out := &SearchPhoneticRulesResult{
+		Total: total,
+		Count: len(rules),
+		Rules: rules,
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, out, nil
+}
+
 func getDerivationsHandler(ctx context.Context, req *mcp.CallToolRequest, args GetDerivationsArgs) (*mcp.CallToolResult, *GetDerivationsResult, error) {
 	id := strings.TrimSpace(args.ID)
 	log.Printf("[Tool Call] get_derivations: id=%q, direction=%q", id, args.Direction)
@@ -1320,6 +1765,35 @@ func buildSemanticSearchInputSchema() *jsonschema.Schema {
 	return s
 }
 
+func buildGetCognatesInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[GetCognatesArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if lexiconIndex != nil {
+		if prop := s.Properties["language"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
+		}
+	}
+	return s
+}
+
+func buildSearchPhoneticRulesInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[SearchPhoneticRulesArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if lexiconIndex != nil {
+		if prop := s.Properties["language"]; prop != nil {
+			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
+		}
+	}
+	if prop := s.Properties["context"]; prop != nil {
+		prop.Enum = []any{"initial", "medial", "final", "cluster"}
+	}
+	return s
+}
+
 func buildGetDerivationsInputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[GetDerivationsArgs](nil)
 	if err != nil {
@@ -1432,6 +1906,50 @@ func createMCPServer() *mcp.Server {
 			OpenWorldHint:   boolPtr(false),
 		},
 	}, getWordDetailsHandler)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "batch_get_word_details",
+		Title:       "Batch Word Details",
+		Description: "Fetch full or field-masked Eldamo details for up to 20 page IDs in a single MCP call (reducing round-trips during neologism construction and community review).",
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Batch Word Details",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, batchGetWordDetailsHandler)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_cognates",
+		Title:       "Cross-Branch Cognates",
+		Description: "Walk from a word ID up to its shared primitive stem(s)/root(s) and return grouped sibling reflexes across Quenya, Sindarin, Telerin, Adunaic, and earlier eras (e.g., Q. cirya¹ ↔ S. cair, Q. resta ↔ S. rîdh).",
+		InputSchema: buildGetCognatesInputSchema(),
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Cross-Branch Cognates",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, getCognatesHandler)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "search_phonetic_rules",
+		Title:       "Phonetic Sound-Law Rules",
+		Description: "Structured search over Eldamo's 520+ historical sound-change rules by source/target sound (from/to), language/era, positional context ('initial', 'medial', 'final', 'cluster'), and keywords.",
+		InputSchema: buildSearchPhoneticRulesInputSchema(),
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Phonetic Sound-Law Rules",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, searchPhoneticRulesHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_derivations",
