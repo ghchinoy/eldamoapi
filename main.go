@@ -2296,6 +2296,8 @@ func createMCPServer() *mcp.Server {
 		}, renderElvishAudioHandler)
 	}
 
+	attachFeedbackTool(server, eldamoIcons)
+
 	// --- MCP Prompts ---
 	// Register the 4 linguistic workflow prompts so any MCP client can invoke them.
 	server.AddPrompt(&mcp.Prompt{

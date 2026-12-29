@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -143,8 +144,11 @@ func isStdoutTTY() bool {
 
 func main() {
 	tokenCmd.Flags().BoolVar(&tokenRaw, "raw", false, "Print only the raw JWT (automatic when stdout is not a TTY)")
+	feedbackCmd.Flags().IntVar(&feedbackLimit, "limit", 20, "Maximum number of recent feedback entries to display")
+	feedbackCmd.Flags().StringVar(&feedbackCategory, "category", "", "Optional category filter (bug, feature, data, ux, other)")
+	feedbackCmd.Flags().BoolVar(&feedbackJSON, "json", false, "Emit raw JSON array for scripting/export")
 	requestsCmd.AddCommand(requestsListCmd, requestsApproveCmd)
-	rootCmd.AddCommand(listCmd, addCmd, preRegisterCmd, grantCmd, revokeScopeCmd, grantAllCmd, tokenCmd, requestsCmd, revokeCmd, deactivateCmd)
+	rootCmd.AddCommand(listCmd, addCmd, preRegisterCmd, grantCmd, revokeScopeCmd, grantAllCmd, tokenCmd, requestsCmd, feedbackCmd, revokeCmd, deactivateCmd)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
@@ -716,4 +720,87 @@ func resolveUID(ctx context.Context, input string) (string, error) {
 		return "", fmt.Errorf("could not find UID for email %s: %w", input, err)
 	}
 	return userRecord.UID, nil
+}
+
+var (
+	feedbackLimit    int
+	feedbackCategory string
+	feedbackJSON     bool
+)
+
+var feedbackCmd = &cobra.Command{
+	Use:   "feedback",
+	Short: "Inspect recent MCP user/agent feedback stored in Firestore (mcp_feedback)",
+	Run: func(cmd *cobra.Command, args []string) {
+		client, err := getFirestoreClient()
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+
+		limit := feedbackLimit
+		if limit <= 0 {
+			limit = 20
+		}
+		ctx := context.Background()
+		q := client.Collection("mcp_feedback").OrderBy("timestamp", firestore.Desc).Limit(limit)
+		if cat := strings.TrimSpace(feedbackCategory); cat != "" {
+			q = client.Collection("mcp_feedback").Where("category", "==", cat).OrderBy("timestamp", firestore.Desc).Limit(limit)
+		}
+
+		iter := q.Documents(ctx)
+		var entries []map[string]any
+		for {
+			doc, err := iter.Next()
+			if err != nil {
+				break
+			}
+			entries = append(entries, doc.Data())
+		}
+
+		if feedbackJSON || !isStdoutTTY() {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(entries); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+
+		if len(entries) == 0 {
+			fmt.Println(subtleStyle.Render("No feedback entries found in mcp_feedback."))
+			return
+		}
+
+		var rows [][]string
+		for _, e := range entries {
+			tsStr := ""
+			if ts, ok := e["timestamp"].(time.Time); ok {
+				tsStr = ts.UTC().Format("2006-01-02 15:04Z")
+			}
+			cat, _ := e["category"].(string)
+			toolName, _ := e["tool_name"].(string)
+			sub, _ := e["subject"].(string)
+			msg, _ := e["message"].(string)
+			if len(msg) > 72 {
+				msg = msg[:69] + "..."
+			}
+			rows = append(rows, []string{tsStr, cat, toolName, sub, msg})
+		}
+
+		t := table.New().
+			Border(lipgloss.RoundedBorder()).
+			BorderStyle(lipgloss.NewStyle().Foreground(colorBorder)).
+			StyleFunc(func(row, col int) lipgloss.Style {
+				if row == table.HeaderRow {
+					return tableHeaderStyle
+				}
+				return tableCellStyle
+			}).
+			Headers("TIMESTAMP", "CAT", "TOOL", "SUBJECT", "MESSAGE").
+			Rows(rows...)
+
+		fmt.Println(titleStyle.Render(fmt.Sprintf("💬 Recent MCP Feedback (%d)", len(entries))))
+		fmt.Println(t)
+	},
 }
