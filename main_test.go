@@ -1351,18 +1351,29 @@ func TestMCPToolSchemas_ValidationAndEmptyStructuredOutputs(t *testing.T) {
 		}
 	}
 
-	t.Run("dataset-derived input schemas expose valid enums", func(t *testing.T) {
+	t.Run("dataset-derived input schemas expose valid enums and allow comma-separated languages", func(t *testing.T) {
 		enq := buildEnquireLexiconInputSchema()
 		if enq == nil {
 			t.Fatal("buildEnquireLexiconInputSchema() returned nil")
 		}
-		langEnum := enq.Properties["language"].Enum
-		speechEnum := enq.Properties["speech"].Enum
-		if len(langEnum) < 40 {
-			t.Errorf("enquire_lexicon language enum len = %d, want >= 40 dataset codes", len(langEnum))
+		langProp := enq.Properties["language"]
+		if langProp == nil {
+			t.Fatal("enquire_lexicon missing language property")
 		}
+		if len(langProp.Enum) != 0 {
+			t.Errorf("enquire_lexicon language Enum should be empty so comma-separated filters like 's,t' pass schema validation, got len=%d", len(langProp.Enum))
+		}
+		if len(langProp.Examples) < 4 {
+			t.Errorf("enquire_lexicon language Examples len = %d, want >= 4", len(langProp.Examples))
+		}
+		speechEnum := enq.Properties["speech"].Enum
 		if len(speechEnum) < 50 {
 			t.Errorf("enquire_lexicon speech enum len = %d, want >= 50 dataset codes", len(speechEnum))
+		}
+
+		phon := buildCheckPhonotacticsInputSchema()
+		if phon == nil || len(phon.Properties["language"].Enum) != 6 {
+			t.Errorf("check_phonotactics language enum = %v, want 6 Q/S codes", phon.Properties["language"].Enum)
 		}
 
 		deriv := buildGetDerivationsInputSchema()
@@ -1947,6 +1958,166 @@ func TestBatchB_CognatesBatchDetailsAndPhoneticRules(t *testing.T) {
 		badCtx, _, err := searchPhoneticRulesHandler(t.Context(), nil, SearchPhoneticRulesArgs{Context: "invalid"})
 		if err != nil || !badCtx.IsError {
 			t.Errorf("expected IsError=true for invalid context")
+		}
+	})
+}
+
+func TestBatchC_CheckPhonotactics_IPAOnly_AndCommaLanguageSchema(t *testing.T) {
+	if lexiconIndex == nil {
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			t.Fatalf("data.GetJSONL() failed: %v", err)
+		}
+		lexiconIndex, err = index.NewIndex(rawBytes)
+		if err != nil {
+			t.Fatalf("index.NewIndex() failed: %v", err)
+		}
+	}
+
+	t.Run("comma-separated language filters pass full MCP server schema validation", func(t *testing.T) {
+		ctx := t.Context()
+		srv := createMCPServer()
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+		ct, st := mcp.NewInMemoryTransports()
+		if _, err := srv.Connect(ctx, st, nil); err != nil {
+			t.Fatalf("srv.Connect failed: %v", err)
+		}
+		cs, err := client.Connect(ctx, ct, nil)
+		if err != nil {
+			t.Fatalf("client.Connect failed: %v", err)
+		}
+		defer func() { _ = cs.Close() }()
+
+		// Previously rejected by flat Enum: language="s,ns,t,ad" on get_cognates (k12.11).
+		cogRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name: "get_cognates",
+			Arguments: map[string]any{
+				"id":       "2977430193",
+				"language": "s,ns,t,ad",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(get_cognates, language=s,ns,t,ad) failed: %v", err)
+		}
+		if cogRes.IsError {
+			t.Fatalf("CallTool(get_cognates, language=s,ns,t,ad) returned IsError: %+v", cogRes.Content)
+		}
+
+		// Previously rejected by flat Enum: language="q,aq" on search_phonetic_rules.
+		ruleRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name: "search_phonetic_rules",
+			Arguments: map[string]any{
+				"from":     "sr",
+				"to":       "ss",
+				"language": "q,aq",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(search_phonetic_rules, language=q,aq) failed: %v", err)
+		}
+		if ruleRes.IsError {
+			t.Fatalf("CallTool(search_phonetic_rules, language=q,aq) returned IsError: %+v", ruleRes.Content)
+		}
+
+		// Also verify check_phonotactics works end-to-end through CallTool.
+		phonRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name: "check_phonotactics",
+			Arguments: map[string]any{
+				"word":     "cirdant",
+				"language": "s",
+				"elements": []string{"cair", "dant"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(check_phonotactics) failed: %v", err)
+		}
+		if phonRes.IsError {
+			t.Fatalf("CallTool(check_phonotactics) returned IsError: %+v", phonRes.Content)
+		}
+		txt := phonRes.Content[0].(*mcp.TextContent).Text
+		if !strings.Contains(txt, "s_compound_lenition") {
+			t.Errorf("expected s_compound_lenition in check_phonotactics output:\n%s", txt)
+		}
+	})
+
+	t.Run("check_phonotactics handler catches Quenya TaN-RuSeL violations and lexicon collisions", func(t *testing.T) {
+		res, rep, err := checkPhonotacticsHandler(t.Context(), nil, CheckPhonotacticsArgs{
+			Word:     "calmak",
+			Language: "q",
+		})
+		if err != nil || rep == nil || res.IsError {
+			t.Fatalf("checkPhonotacticsHandler(calmak) failed: res=%+v err=%v", res, err)
+		}
+		if rep.Valid || len(rep.Violations) == 0 {
+			t.Errorf("expected invalid Quenya coinage 'calmak', got %+v", rep)
+		}
+		if rep.IPA == "" || rep.Syllables == "" || rep.Stress == "" {
+			t.Errorf("expected non-empty IPA/Syllables/Stress, got %+v", rep)
+		}
+
+		// Unsupported language returns IsError=true cleanly.
+		badRes, _, err := checkPhonotacticsHandler(t.Context(), nil, CheckPhonotacticsArgs{
+			Word:     "ash",
+			Language: "bs",
+		})
+		if err != nil || !badRes.IsError {
+			t.Errorf("expected IsError=true for unsupported language 'bs'")
+		}
+	})
+
+	t.Run("render_elvish_audio ipa_only succeeds offline without hitting TTS backend", func(t *testing.T) {
+		called := false
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer ts.Close()
+
+		// Works even when ELVISH_TTS_URL is unset or backed by a 503 outage.
+		t.Setenv("ELVISH_TTS_URL", "")
+		readerCtx := context.WithValue(t.Context(), claimsKey, jwt.MapClaims{
+			"sub":    "reader-only",
+			"scopes": []any{"lexicon:read"},
+		})
+
+		res, out, err := renderElvishAudioHandler(readerCtx, nil, RenderElvishAudioArgs{
+			Text:     "Namárië",
+			Language: "q",
+			IPAOnly:  true,
+		})
+		if err != nil || res.IsError || out == nil {
+			t.Fatalf("renderElvishAudioHandler(ipa_only) failed: res=%+v err=%v", res, err)
+		}
+		if called {
+			t.Fatal("ipa_only mode unexpectedly contacted remote TTS backend")
+		}
+		if out.Source != "local_g2p" || out.AudioURL != "" {
+			t.Errorf("unexpected ipa_only metadata: source=%q audio_url=%q", out.Source, out.AudioURL)
+		}
+		if out.CanonicalPhonemes != "naˈmaːriɛ" || out.Phonemes != "naˈmaːɾiɛ" || out.Syllables != "na.MÁ.ri.ë" {
+			t.Errorf("unexpected ipa_only output: %+v", out)
+		}
+		if !strings.Contains(out.Stress, "penult") {
+			t.Errorf("expected penult stress description, got %q", out.Stress)
+		}
+
+		// Missing claims still rejected.
+		noClaimsRes, _, err := renderElvishAudioHandler(t.Context(), nil, RenderElvishAudioArgs{
+			Text:    "Elen",
+			IPAOnly: true,
+		})
+		if err != nil || !noClaimsRes.IsError {
+			t.Errorf("expected IsError=true when claims missing for ipa_only")
+		}
+
+		// Remote 503 on normal mode surfaces ipa_only hint.
+		t.Setenv("ELVISH_TTS_URL", ts.URL)
+		audioCtx := context.WithValue(t.Context(), claimsKey, bypassClaims)
+		_, _, err503 := renderElvishAudioHandler(audioCtx, nil, RenderElvishAudioArgs{
+			Text: "Elen",
+		})
+		if err503 == nil || !strings.Contains(err503.Error(), "ipa_only=true") {
+			t.Errorf("expected 503 error to include ipa_only=true hint, got %v", err503)
 		}
 	})
 }

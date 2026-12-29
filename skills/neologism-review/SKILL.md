@@ -29,6 +29,7 @@ For each submitted candidate:
 Audit every submission against these five common failure modes:
 
 ### A. Phonotactics & Hard-Gate Violations
+* Run **`check_phonotactics(word, language, elements=[...])`** on every submission first to catch exact/diacritic-folded lexicon collisions, rule violations, and mutation/shortening warnings with Eldamo rule citations.
 * **Quenya:** Word-final consonant must obey *TaN-RuSeL* (`t, n, r, s, l`); flag illegal medial clusters (`*rmb`, `*ryr`); check vowel shortening in final compound elements (`már` → `-mar`).
 * **Sindarin:** Verify soft mutation (lenition) at compound boundaries (`p/t/c → b/d/g`, `b/d/g → v/dh/Ø`, `m/s → v/h`, e.g., `cirdant` → `*círdhant`), noting attested nasal-blocked exceptions (e.g., *Mordor* < `mor-ndor`, `*círdúnad`). Check pre-tonic/cluster & polysyllabic vowel shortening (`cair` → `cír-`, `pêl` → `pel-`, `rîdh` → `-ridh`, `î` → `í`).
 
@@ -46,7 +47,7 @@ Audit every submission against these five common failure modes:
 * When a community submission is only a **verb** (e.g. `cirruxa-`, `luttumba-`) or an **adjective**, do not dismiss it for lacking a noun — proactively derive and score the missing **noun / verb / adjective** counterparts (e.g. `cirruxa-` → `*ciryaruxië`, `luttumba-` → `*luttumbalë`) so the author sees how well the stem scales into a full paradigm.
 
 ### E. Pronunciation / "Voice Test"
-* When `render_elvish_audio` is available, run candidate finalists through it (passing `language: "quenya"` or `"sindarin"`) to verify stress placement, syllable balance, and acoustic iconicity.
+* When `render_elvish_audio` is available, run candidate finalists through it (passing `language: "quenya"` or `"sindarin"`) to verify stress placement, syllable balance, and acoustic iconicity. Use **`ipa_only: true`** (or `check_phonotactics`) whenever WAV synthesis isn't needed or the remote TTS service is unavailable.
 
 ---
 

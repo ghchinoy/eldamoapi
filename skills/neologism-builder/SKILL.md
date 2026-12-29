@@ -82,9 +82,9 @@ When joining words in Sindarin, you must handle consonant clashes and mutations:
         *   **Verb:** (The action, e.g., *Yavanta-*)
         *   **Adjective:** (The quality, e.g., *Yavanya*)
 3.  **Linguistic Verification:**
-    *   Verify the Quenya final consonant filter, Sindarin mutations/sandhi, and final syllable vowel lengths.
+    *   Run **`check_phonotactics(word, language, elements=[...])`** on every candidate coinage to deterministically verify headword collisions, Quenya TaN-RuSeL finals, illegal clusters, Sindarin soft mutation / nasal-blocked exceptions, vowel shortening, verb gerund fit (`-ed¹` vs `-ad¹`), and Appendix E stress/IPA — grounded in Eldamo phonetic-rule IDs.
 4.  **The "Voice Test":**
-    *   If available, generate a pronunciation using `render_elvish_audio` to see if it carries the right "weight" or tone for the concept.
+    *   If available, generate a pronunciation using `render_elvish_audio` to see if it carries the right "weight" or tone for the concept. Pass **`ipa_only: true`** when you only need Appendix E IPA, Kokoro phonemes, syllables, and primary stress (works offline and during TTS service outages).
 
 ---
 

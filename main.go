@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
+	"github.com/ghchinoy/eldamoapi/internal/phonology"
 	"github.com/ghchinoy/mcpkit/netsec"
 	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
@@ -128,12 +129,12 @@ type GetCognatesResult struct {
 }
 
 type SearchPhoneticRulesArgs struct {
-	From       string `json:"from,omitempty" jsonschema:"Optional source sound or cluster pattern (e.g., 'sr', 'nm', 'zm', 'V̄CC')."`
-	To         string `json:"to,omitempty" jsonschema:"Optional resulting sound or cluster pattern (e.g., 'ss', 'nw', 'mm', 'V̆CC')."`
-	Language   string `json:"language,omitempty" jsonschema:"Optional language filter (e.g., 'q,aq', 's,os', 'quenya', 'sindarin', 'ad')."`
+	From       string `json:"from,omitempty" jsonschema:"Optional source sound or cluster pattern (e.g., 'sr', 'nm', 'zm', 'zr', 'V̄CC'). Expands Eldamo '{...}' phoneme classes cleanly and also surfaces multi-stage developments noted in rule summaries (e.g., sr > zr > rr)."`
+	To         string `json:"to,omitempty" jsonschema:"Optional resulting sound or cluster pattern (e.g., 'ss', 'nw', 'mm', 'V̆CC'). Expands Eldamo '{...}' phoneme classes."`
+	Language   string `json:"language,omitempty" jsonschema:"Optional language filter (e.g., 'q,aq', 's,os', 'quenya', 'sindarin', 'ad'). Accepts single codes or arbitrary comma-separated combinations."`
 	IncludeNeo bool   `json:"include_neo,omitempty" jsonschema:"When true, expands classical language filters to include Neo-Elvish counterparts."`
 	Context    string `json:"context,omitempty" jsonschema:"Optional positional context filter: 'initial', 'medial', 'final', or 'cluster'."`
-	Query      string `json:"query,omitempty" jsonschema:"Optional free-text keyword filter across rule titles and notes (e.g., 'shortened', 'lenition', 'apocope')."`
+	Query      string `json:"query,omitempty" jsonschema:"Optional free-text keyword filter across full rule titles and prose notes (e.g., 'shortened', 'lenition', 'apocope', 'sr > zr')."`
 	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum number of matching phonetic rules to return (default 20, max 50)."`
 }
 
@@ -171,22 +172,31 @@ type GetEtymologyGraphArgs struct {
 	Title     string   `json:"title,omitempty" jsonschema:"Optional diagram title when format includes 'dot'"`
 }
 
+type CheckPhonotacticsArgs struct {
+	Word     string   `json:"word" jsonschema:"The candidate Quenya or Sindarin word (or hyphenated compound) to validate."`
+	Language string   `json:"language" jsonschema:"Target Elvish language: 'q'/'nq'/'quenya' for Quenya or 's'/'ns'/'sindarin' for Sindarin."`
+	Elements []string `json:"elements,omitempty" jsonschema:"Optional list of constituent Eldamo page-IDs or headwords (e.g., ['cair', 'dant'] or ['1507132685', '1731569362']) to enable compound boundary, Sindarin lenition/nasal-block, vowel-shortening, and verb-gerund checks."`
+}
+
 type RenderElvishAudioArgs struct {
 	Text     string  `json:"text" jsonschema:"The Elvish word or phrase to pronounce."`
 	Voice    string  `json:"voice,omitempty" jsonschema:"Optional voice identifier. Recommended: 'ef_dora' (default, pure monophthongs & crisp alveolar tap), 'if_sara' (Sindarin/verse), 'bf_emma' (British RP), 'em_alex', 'im_nicola', 'ff_siwis' (legacy 'sarah', 'bella', 'adam' also supported)."`
 	Speed    float64 `json:"speed,omitempty" jsonschema:"Optional playback speed, default 0.8."`
 	Language string  `json:"language,omitempty" jsonschema:"Optional Elvish language mode ('quenya' or 'sindarin'; also accepts Eldamo codes 'q'/'nq'/'s'/'ns') for accurate hiatus, consonantal y, and final -f rules."`
+	IPAOnly  bool    `json:"ipa_only,omitempty" jsonschema:"When true, returns canonical Appendix E IPA, Kokoro phonemes, syllabification, and primary stress computed locally without calling the remote TTS service (no audio_url; works offline and during TTS outages)."`
 }
 
 type RenderElvishAudioResult struct {
 	Text              string  `json:"text"`
-	Voice             string  `json:"voice"`
-	Speed             float64 `json:"speed"`
+	Voice             string  `json:"voice,omitempty"`
+	Speed             float64 `json:"speed,omitempty"`
 	Language          string  `json:"language,omitempty"`
 	Phonemes          string  `json:"phonemes"`
 	CanonicalPhonemes string  `json:"canonical_phonemes,omitempty"`
 	Syllables         string  `json:"syllables,omitempty"`
-	AudioURL          string  `json:"audio_url"`
+	Stress            string  `json:"stress,omitempty"`
+	Source            string  `json:"source,omitempty"`
+	AudioURL          string  `json:"audio_url,omitempty"`
 }
 
 // LexiconEntrySummary is a compact projection of index.FlatWord used by list
@@ -405,6 +415,65 @@ func normalizeTTSLanguage(raw string) string {
 
 func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, args RenderElvishAudioArgs) (*mcp.CallToolResult, *RenderElvishAudioResult, error) {
 	claims, ok := ClaimsFromContext(ctx)
+	language := normalizeTTSLanguage(args.Language)
+
+	if args.IPAOnly {
+		if !ok || (!authorizeScopes(claims, "lexicon:read") && !authorizeScopes(claims, "audio:generate")) {
+			log.Printf("[Tool Result] render_elvish_audio (ipa_only): rejected: missing required scope lexicon:read or audio:generate")
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: "Error: insufficient scope — IPA analysis requires 'lexicon:read' or 'audio:generate' scope."},
+				},
+				IsError: true,
+			}, nil, nil
+		}
+		text := strings.TrimSpace(args.Text)
+		if text == "" {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: "Error: text cannot be empty."},
+				},
+				IsError: true,
+			}, nil, nil
+		}
+		log.Printf("[Tool Call] render_elvish_audio: text=%q (ipa_only=true, language=%q)", text, language)
+		pros := phonology.AnalyzeText(text, language)
+		log.Printf("[Tool Result] render_elvish_audio: local_g2p for %q (language=%q, syllables=%q, canonical=%q, phonemes=%q)",
+			text, language, pros.Syllables, pros.CanonicalPhonemes, pros.KokoroPhonemes)
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Appendix E pronunciation for %q (ipa_only", text)
+		if language != "" {
+			fmt.Fprintf(&sb, ", language: %s", language)
+		}
+		sb.WriteString(").\n")
+		if pros.CanonicalPhonemes != "" {
+			fmt.Fprintf(&sb, "\nCanonical IPA: %s", pros.CanonicalPhonemes)
+		}
+		if pros.Syllables != "" {
+			fmt.Fprintf(&sb, "\nSyllables: %s", pros.Syllables)
+		}
+		if pros.Stress != "" {
+			fmt.Fprintf(&sb, "\nStress: %s", pros.Stress)
+		}
+		fmt.Fprintf(&sb, "\nKokoro Phonemes: %s", pros.KokoroPhonemes)
+
+		result := &RenderElvishAudioResult{
+			Text:              text,
+			Language:          language,
+			Phonemes:          pros.KokoroPhonemes,
+			CanonicalPhonemes: pros.CanonicalPhonemes,
+			Syllables:         pros.Syllables,
+			Stress:            pros.Stress,
+			Source:            "local_g2p",
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: sb.String()},
+			},
+		}, result, nil
+	}
+
 	if !ok || !authorizeScopes(claims, "audio:generate") {
 		log.Printf("[Tool Result] render_elvish_audio: rejected: missing required scope audio:generate")
 		return &mcp.CallToolResult{
@@ -423,16 +492,15 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	if speed == 0 {
 		speed = 0.8 // Default to slightly slower
 	}
-	language := normalizeTTSLanguage(args.Language)
 
-	log.Printf("[Tool Call] render_elvish_audio: text=%q (voice=%q, speed=%.1f, language=%q)", args.Text, voice, speed, language)
+	log.Printf("[Tool Call] render_elvish_audio: text=%q (voice=%q, speed=%.1f, language=%q, ipa_only=false)", args.Text, voice, speed, language)
 
 	ttsURL := strings.TrimRight(strings.TrimSpace(os.Getenv("ELVISH_TTS_URL")), "/")
 	if ttsURL == "" {
 		log.Printf("[Tool Result] render_elvish_audio: error: ELVISH_TTS_URL not configured")
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: "Error: ELVISH_TTS_URL not configured."},
+				&mcp.TextContent{Text: "Error: ELVISH_TTS_URL not configured (tip: pass ipa_only=true for offline Appendix E IPA, syllables, and stress)."},
 			},
 			IsError: true,
 		}, nil, nil
@@ -460,7 +528,7 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	resp, err := ttsHTTPClient.Do(httpReq)
 	if err != nil {
 		log.Printf("[Tool Result] render_elvish_audio: failed to call TTS service: %v", err)
-		return nil, nil, fmt.Errorf("failed to call TTS service: %w", err)
+		return nil, nil, fmt.Errorf("failed to call TTS service (hint: pass ipa_only=true for offline IPA/stress): %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -474,10 +542,14 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 			detail = apiErr.Detail
 		}
 		log.Printf("[Tool Result] render_elvish_audio: TTS service returned status %d: %s", resp.StatusCode, detail)
-		if detail != "" {
-			return nil, nil, fmt.Errorf("TTS service returned status %d: %s", resp.StatusCode, detail)
+		hint := ""
+		if resp.StatusCode >= 500 {
+			hint = " (hint: pass ipa_only=true for offline IPA/stress)"
 		}
-		return nil, nil, fmt.Errorf("TTS service returned status: %d", resp.StatusCode)
+		if detail != "" {
+			return nil, nil, fmt.Errorf("TTS service returned status %d: %s%s", resp.StatusCode, detail, hint)
+		}
+		return nil, nil, fmt.Errorf("TTS service returned status: %d%s", resp.StatusCode, hint)
 	}
 
 	var ttsResp struct {
@@ -491,6 +563,7 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		return nil, nil, fmt.Errorf("failed to decode TTS response: %w", err)
 	}
 
+	localPros := phonology.AnalyzeText(args.Text, language)
 	fullAudioURL := ttsURL + ttsResp.AudioURL
 	log.Printf("[Tool Result] render_elvish_audio: synthesized for %q (voice=%q, language=%q, canonical=%q, phonemes=%q, audio_url=%q)",
 		args.Text, voice, language, ttsResp.CanonicalPhonemes, ttsResp.Phonemes, fullAudioURL)
@@ -507,6 +580,9 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	if ttsResp.Syllables != "" {
 		fmt.Fprintf(&sb, "\nSyllables: %s", ttsResp.Syllables)
 	}
+	if localPros.Stress != "" {
+		fmt.Fprintf(&sb, "\nStress: %s", localPros.Stress)
+	}
 	fmt.Fprintf(&sb, "\nKokoro Phonemes: %s\nAudio URL: %s", ttsResp.Phonemes, fullAudioURL)
 
 	result := &RenderElvishAudioResult{
@@ -517,6 +593,8 @@ func renderElvishAudioHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 		Phonemes:          ttsResp.Phonemes,
 		CanonicalPhonemes: ttsResp.CanonicalPhonemes,
 		Syllables:         ttsResp.Syllables,
+		Stress:            localPros.Stress,
+		Source:            "tts_service",
 		AudioURL:          fullAudioURL,
 	}
 	return &mcp.CallToolResult{
@@ -1312,6 +1390,72 @@ func searchPhoneticRulesHandler(ctx context.Context, req *mcp.CallToolRequest, a
 	}, out, nil
 }
 
+func checkPhonotacticsHandler(ctx context.Context, req *mcp.CallToolRequest, args CheckPhonotacticsArgs) (*mcp.CallToolResult, *phonology.PhonotacticsReport, error) {
+	log.Printf("[Tool Call] check_phonotactics: word=%q, language=%q, elements=%v", args.Word, args.Language, args.Elements)
+	report, err := phonology.Check(lexiconIndex, args.Word, args.Language, args.Elements)
+	if err != nil {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: fmt.Sprintf("Error: %v", err)},
+			},
+			IsError: true,
+		}, nil, nil
+	}
+
+	var sb strings.Builder
+	status := "VALID"
+	if !report.Valid {
+		status = "INVALID"
+	}
+	fmt.Fprintf(&sb, "Phonotactics [%s] %q (%s): %s | IPA: /%s/ | Stress: %s\n",
+		status, report.Word, report.Language, report.Syllables, report.IPA, report.Stress)
+	fmt.Fprintf(&sb, "Collisions: %d | Violations: %d | Warnings: %d\n",
+		len(report.Collisions), len(report.Violations), len(report.Warnings))
+
+	maxItems := 10
+	if isStructuredFirstClient(req) {
+		maxItems = 5
+	}
+	if len(report.Collisions) > 0 {
+		sb.WriteString("\nHeadword collisions:\n")
+		for i, c := range report.Collisions {
+			if i >= maxItems {
+				fmt.Fprintf(&sb, "… plus %d more collisions in structuredContent.collisions.\n", len(report.Collisions)-i)
+				break
+			}
+			fmt.Fprintf(&sb, "- [%s] (%s, %s, %s) %s — %s\n", c.ID, c.Language, c.Speech, c.MatchType, c.Word, c.Gloss)
+		}
+	}
+	if len(report.Violations) > 0 {
+		sb.WriteString("\nViolations:\n")
+		for _, v := range report.Violations {
+			if v.RuleID != "" {
+				fmt.Fprintf(&sb, "- [%s] %s (rule [%s] %s)\n", v.Code, v.Message, v.RuleID, v.RuleTitle)
+			} else {
+				fmt.Fprintf(&sb, "- [%s] %s\n", v.Code, v.Message)
+			}
+		}
+	}
+	if len(report.Warnings) > 0 {
+		sb.WriteString("\nWarnings:\n")
+		for _, w := range report.Warnings {
+			if w.RuleID != "" {
+				fmt.Fprintf(&sb, "- [%s] %s (rule [%s] %s)\n", w.Code, w.Message, w.RuleID, w.RuleTitle)
+			} else {
+				fmt.Fprintf(&sb, "- [%s] %s\n", w.Code, w.Message)
+			}
+		}
+	}
+
+	log.Printf("[Tool Result] check_phonotactics: word=%q valid=%v collisions=%d violations=%d warnings=%d",
+		report.Word, report.Valid, len(report.Collisions), len(report.Violations), len(report.Warnings))
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: sb.String()},
+		},
+	}, report, nil
+}
+
 func getDerivationsHandler(ctx context.Context, req *mcp.CallToolRequest, args GetDerivationsArgs) (*mcp.CallToolResult, *GetDerivationsResult, error) {
 	id := strings.TrimSpace(args.ID)
 	log.Printf("[Tool Call] get_derivations: id=%q, direction=%q", id, args.Direction)
@@ -1703,12 +1847,6 @@ func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 // createMCPServer instantiates and configures the MCP server with all tools,
 // prompts, resources, resource templates, completions, and SEP-2549 cache hints.
 var (
-	commonLanguageAliases = []string{
-		"quenya", "neo-quenya", "quenya+neo", "q,nq",
-		"sindarin", "neo-sindarin", "sindarin+neo", "s,ns",
-		"primitive", "primitive+neo", "p,np",
-		"noldorin", "telerin", "adunaic", "khuzdul", "gnomish",
-	}
 	commonSpeechAliases = []string{
 		"noun", "verb", "adjective", "adverb", "pronoun",
 		"preposition", "conjunction", "interjection", "prefix", "suffix",
@@ -1730,15 +1868,26 @@ func mergeUniqueStrings(slices ...[]string) []any {
 	return out
 }
 
+// configureLanguageFilterProperty intentionally omits a flat JSON Schema enum on
+// multi-language filter fields so go-sdk validation allows arbitrary comma-separated
+// combinations (e.g., "s,t", "q,aq", "s,os", "quenya+neo") that index.ResolveLanguages
+// validates server-side. Single-value language lists remain discoverable via
+// eldamo://languages and MCP prompt/resource completions.
+func configureLanguageFilterProperty(prop *jsonschema.Schema) {
+	if prop == nil {
+		return
+	}
+	prop.Enum = nil
+	prop.Examples = []any{"q", "s", "q,nq", "s,ns", "s,t", "q,aq", "s,os", "quenya+neo"}
+}
+
 func buildEnquireLexiconInputSchema() *jsonschema.Schema {
 	s, err := jsonschema.For[EnquireLexiconArgs](nil)
 	if err != nil {
 		return nil
 	}
+	configureLanguageFilterProperty(s.Properties["language"])
 	if lexiconIndex != nil {
-		if prop := s.Properties["language"]; prop != nil {
-			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
-		}
 		if prop := s.Properties["speech"]; prop != nil {
 			prop.Enum = mergeUniqueStrings(lexiconIndex.Speeches(), commonSpeechAliases)
 		}
@@ -1754,10 +1903,8 @@ func buildSemanticSearchInputSchema() *jsonschema.Schema {
 	if err != nil {
 		return nil
 	}
+	configureLanguageFilterProperty(s.Properties["language"])
 	if lexiconIndex != nil {
-		if prop := s.Properties["language"]; prop != nil {
-			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
-		}
 		if prop := s.Properties["speech"]; prop != nil {
 			prop.Enum = mergeUniqueStrings(lexiconIndex.Speeches(), commonSpeechAliases)
 		}
@@ -1770,11 +1917,7 @@ func buildGetCognatesInputSchema() *jsonschema.Schema {
 	if err != nil {
 		return nil
 	}
-	if lexiconIndex != nil {
-		if prop := s.Properties["language"]; prop != nil {
-			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
-		}
-	}
+	configureLanguageFilterProperty(s.Properties["language"])
 	return s
 }
 
@@ -1783,13 +1926,20 @@ func buildSearchPhoneticRulesInputSchema() *jsonschema.Schema {
 	if err != nil {
 		return nil
 	}
-	if lexiconIndex != nil {
-		if prop := s.Properties["language"]; prop != nil {
-			prop.Enum = mergeUniqueStrings(lexiconIndex.Languages(), commonLanguageAliases)
-		}
-	}
+	configureLanguageFilterProperty(s.Properties["language"])
 	if prop := s.Properties["context"]; prop != nil {
 		prop.Enum = []any{"initial", "medial", "final", "cluster"}
+	}
+	return s
+}
+
+func buildCheckPhonotacticsInputSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[CheckPhonotacticsArgs](nil)
+	if err != nil {
+		return nil
+	}
+	if prop := s.Properties["language"]; prop != nil {
+		prop.Enum = []any{"q", "nq", "quenya", "s", "ns", "sindarin"}
 	}
 	return s
 }
@@ -1952,6 +2102,21 @@ func createMCPServer() *mcp.Server {
 	}, searchPhoneticRulesHandler)
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "check_phonotactics",
+		Title:       "Check Elvish Phonotactics",
+		Description: "Deterministic pure-Go phonotactic validator for candidate Quenya & Sindarin coinages: checks exact/diacritic-folded headword collisions, TaN-RuSeL final consonants, illegal clusters, Sindarin soft mutation / nasal-blocked exceptions, polysyllabic vowel shortening, verb gerund suffixes (-ed¹ vs -ad¹), and returns Appendix E syllables, primary stress, and canonical IPA grounded in Eldamo rule IDs.",
+		InputSchema: buildCheckPhonotacticsInputSchema(),
+		Icons:       eldamoIcons,
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Check Elvish Phonotactics",
+			ReadOnlyHint:    true,
+			DestructiveHint: boolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   boolPtr(false),
+		},
+	}, checkPhonotacticsHandler)
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_derivations",
 		Title:       "Derivation Tree",
 		Description: "Retrieve derivation history ('ancestors' or 'descendants') of a word by its unique page ID.",
@@ -2016,7 +2181,7 @@ func createMCPServer() *mcp.Server {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "render_elvish_audio",
 			Title:       "Pronounce Elvish",
-			Description: "Synthesizes pronunciation for Elvish words or phrases using Kokoro-based TTS.",
+			Description: "Synthesizes pronunciation for Elvish words or phrases using Kokoro-based TTS, or computes offline Appendix E IPA, Kokoro phonemes, syllabification, and primary stress when ipa_only=true.",
 			Icons:       eldamoIcons,
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Pronounce Elvish",

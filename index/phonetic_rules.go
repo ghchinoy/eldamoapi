@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // PhoneticRuleOptions configures structured lookup over Eldamo phonetic-rule entries.
@@ -32,6 +33,182 @@ func cleanSoundPattern(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.Trim(s, "[]/")
 	return FoldDiacritics(s)
+}
+
+// splitTopLevelAlts splits an Eldamo phonetic pattern on '|' characters outside
+// of '{...}' phoneme classes (e.g., "{zð}r|{zð}l" -> ["{zð}r", "{zð}l"], while
+// preserving "-SS{ll|nn|ss}" as a single alternative).
+func splitTopLevelAlts(pattern string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i, r := range pattern {
+		switch r {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth == 0 {
+				if part := strings.TrimSpace(pattern[start:i]); part != "" {
+					out = append(out, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if tail := strings.TrimSpace(pattern[start:]); tail != "" {
+		out = append(out, tail)
+	}
+	return out
+}
+
+// splitClassItems extracts the individual phoneme options from inside a '{...}'
+// class, keeping combining marks and modifier letters (e.g., 'ʰ', '̥') attached
+// to their base rune. If '|' appears inside the braces, splits on '|'.
+func splitClassItems(inner string) []string {
+	if strings.ContainsRune(inner, '|') {
+		var items []string
+		for _, p := range strings.Split(inner, "|") {
+			if t := strings.TrimSpace(p); t != "" {
+				items = append(items, t)
+			}
+		}
+		return items
+	}
+	var items []string
+	for _, r := range inner {
+		if (unicode.Is(unicode.Mn, r) || r == 'ʰ' || r == 'ʷ' || r == 'ʲ' || r == '̥' || r == '̄' || r == '̆') && len(items) > 0 {
+			items[len(items)-1] += string(r)
+		} else {
+			items = append(items, string(r))
+		}
+	}
+	return items
+}
+
+// expandPhoneticAlt expands '{...}' phoneme classes in a single alternative
+// (stripping subscript index digits like '₁'/'₂') up to a safe cap so
+// "{bdglrzmŋ}₁ɣ" yields ["bɣ", "dɣ", ..., "zɣ", "mɣ", "ŋɣ"] instead of
+// falsely matching the literal substring "zm" inside the character class.
+func expandPhoneticAlt(alt string) []string {
+	const maxExpansions = 64
+	cleaned := strings.NewReplacer("₁", "", "₂", "", "₃", "").Replace(alt)
+	results := []string{""}
+
+	runes := []rune(cleaned)
+	for i := 0; i < len(runes); {
+		if runes[i] == '{' {
+			closeIdx := -1
+			for j := i + 1; j < len(runes); j++ {
+				if runes[j] == '}' {
+					closeIdx = j
+					break
+				}
+			}
+			if closeIdx > i+1 {
+				items := splitClassItems(string(runes[i+1 : closeIdx]))
+				if len(items) > 0 {
+					next := make([]string, 0, min(len(results)*len(items), maxExpansions))
+					for _, prefix := range results {
+						for _, item := range items {
+							next = append(next, prefix+item)
+							if len(next) >= maxExpansions {
+								break
+							}
+						}
+						if len(next) >= maxExpansions {
+							break
+						}
+					}
+					results = next
+					i = closeIdx + 1
+					continue
+				}
+			}
+		}
+		ch := string(runes[i])
+		for k := range results {
+			results[k] += ch
+		}
+		i++
+	}
+	return results
+}
+
+// matchesPhoneticAttr matches a caller's sound pattern against an Eldamo
+// structured `from` or `rule` attribute while expanding `{...}` phoneme classes
+// so substrings purely inside a class (like "zm" in "{bdglrzmŋ}₁ɣ") do not
+// trigger false positives, while concrete class members (like "zr" in "{zð}r")
+// match accurately. Returns (matched, exactAlt).
+func matchesPhoneticAttr(rawAttr, patternRaw, patternClean string) (bool, bool) {
+	if rawAttr == "" || patternClean == "" {
+		return false, false
+	}
+	// If the caller explicitly wrote a brace class expression, match raw directly.
+	if strings.ContainsAny(patternRaw, "{}") {
+		if rawAttr == patternRaw || FoldDiacritics(rawAttr) == patternClean {
+			return true, true
+		}
+		return strings.Contains(rawAttr, patternRaw) || strings.Contains(FoldDiacritics(rawAttr), patternClean), false
+	}
+	matched := false
+	for _, alt := range splitTopLevelAlts(rawAttr) {
+		for _, expanded := range expandPhoneticAlt(alt) {
+			foldedExp := FoldDiacritics(expanded)
+			if expanded == patternRaw || foldedExp == patternClean {
+				return true, true
+			}
+			if strings.Contains(expanded, patternRaw) || strings.Contains(foldedExp, patternClean) {
+				matched = true
+			}
+		}
+	}
+	return matched, false
+}
+
+// containsStandaloneSoundToken checks whether sound (len >= 2) appears as a
+// standalone token in the lead portion of folded prose notes (e.g. "sl, sr
+// eventually assimilated" or "sm, sn > zm, zn"), capturing multi-stage sound
+// developments without matching arbitrary substrings inside English words.
+func containsStandaloneSoundToken(foldedNotes, sound string) bool {
+	if len([]rune(sound)) < 2 || foldedNotes == "" {
+		return false
+	}
+	// Limit scan to the opening summary of the rule notes where Eldamo states
+	// intermediate stages (e.g., sr > zr > rr, sm > zm > mm).
+	lead := foldedNotes
+	if len(lead) > 400 {
+		lead = lead[:400]
+	}
+	start := 0
+	for {
+		pos := strings.Index(lead[start:], sound)
+		if pos < 0 {
+			return false
+		}
+		abs := start + pos
+		end := abs + len(sound)
+		leftOK := abs == 0
+		if !leftOK {
+			r := rune(lead[abs-1])
+			leftOK = !unicode.IsLetter(r)
+		}
+		rightOK := end == len(lead)
+		if !rightOK {
+			r := rune(lead[end])
+			rightOK = !unicode.IsLetter(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + 1
+		if start >= len(lead) {
+			return false
+		}
+	}
 }
 
 // splitRuleTitle splits an Eldamo phonetic-rule title like "[sr] became [ss]"
@@ -114,31 +291,45 @@ func (idx *Index) SearchPhoneticRules(opts PhoneticRuleOptions) ([]PhoneticRuleM
 		sc := languageEraScore(w.Language)
 
 		if fromClean != "" {
-			inFromAttr := w.From != "" && (strings.Contains(w.From, fromRaw) || strings.Contains(foldedFrom, fromClean))
-			inTitleLHS := strings.Contains(lhs, "["+fromClean+"]") || strings.Contains(lhs, fromClean)
+			inFromAttr, exactFromAttr := matchesPhoneticAttr(w.From, fromRaw, fromClean)
+			inTitleBracket := strings.Contains(lhs, "["+fromClean+"]")
+			inTitleLHS := inTitleBracket || strings.Contains(lhs, fromClean)
 			inFullTitle := !hasSplit && strings.Contains(foldedWord, fromClean)
-			if !inFromAttr && !inTitleLHS && !inFullTitle {
+			inLeadNotes := containsStandaloneSoundToken(foldedNotes, fromClean)
+			if !inFromAttr && !inTitleLHS && !inFullTitle && !inLeadNotes {
 				continue
 			}
-			if inFromAttr {
-				sc += 120
+			if exactFromAttr {
+				sc += 150
+			} else if inFromAttr {
+				sc += 90
 			}
-			if inTitleLHS {
+			if inTitleBracket {
+				sc += 160
+			} else if inTitleLHS {
 				sc += 100
+			}
+			if !inFromAttr && !inTitleLHS && !inFullTitle && inLeadNotes {
+				sc += 40
 			}
 		}
 
 		if toClean != "" {
-			inRuleAttr := w.Rule != "" && (strings.Contains(w.Rule, toRaw) || strings.Contains(foldedRule, toClean))
-			inTitleRHS := hasSplit && (strings.Contains(rhs, "["+toClean+"]") || strings.Contains(rhs, toClean))
+			inRuleAttr, exactRuleAttr := matchesPhoneticAttr(w.Rule, toRaw, toClean)
+			inTitleBracket := hasSplit && strings.Contains(rhs, "["+toClean+"]")
+			inTitleRHS := hasSplit && (inTitleBracket || strings.Contains(rhs, toClean))
 			inFullTitle := !hasSplit && strings.Contains(foldedWord, toClean)
 			if !inRuleAttr && !inTitleRHS && !inFullTitle {
 				continue
 			}
-			if inRuleAttr {
-				sc += 120
+			if exactRuleAttr {
+				sc += 150
+			} else if inRuleAttr {
+				sc += 90
 			}
-			if inTitleRHS {
+			if inTitleBracket {
+				sc += 160
+			} else if inTitleRHS {
 				sc += 100
 			}
 		}
