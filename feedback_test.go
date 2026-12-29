@@ -103,7 +103,7 @@ func TestFeedbackTool_OptInSelfHidingAndSinks(t *testing.T) {
 				"category":  "ux",
 				"tool_name": "check_phonotactics",
 				"rating":    5,
-				"context":   map[string]string{"word_id": "1507132685"},
+				"context":   map[string]string{"word_id": "1507132685", "candidate": "círdúnad", "reference": "Dúnedain"},
 			},
 		})
 		if err != nil {
@@ -135,6 +135,9 @@ func TestFeedbackTool_OptInSelfHidingAndSinks(t *testing.T) {
 		}
 		if entry.ServerName != "eldamo-mcp-server" || entry.ServerVersion != eldamoServerVersion {
 			t.Errorf("serverInfo = (%q, %q), want (eldamo-mcp-server, %s)", entry.ServerName, entry.ServerVersion, eldamoServerVersion)
+		}
+		if entry.Context["candidate"] != "círdúnad" || entry.Context["reference"] != "Dúnedain" {
+			t.Errorf("UTF-8 diacritics stripped from context: got %+v", entry.Context)
 		}
 	})
 

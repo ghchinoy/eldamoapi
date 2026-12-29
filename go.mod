@@ -7,11 +7,12 @@ require (
 	firebase.google.com/go/v4 v4.23.0
 	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/charmbracelet/lipgloss v1.1.1
-	github.com/ghchinoy/mcpkit v0.3.0
+	github.com/ghchinoy/mcpkit v0.3.1
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/spf13/cobra v1.10.2
+	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.45.0
 	google.golang.org/api v0.319.0
 	google.golang.org/genai v1.85.0
@@ -82,7 +83,6 @@ require (
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
-	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
