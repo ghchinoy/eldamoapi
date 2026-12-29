@@ -121,6 +121,36 @@ func TestBuildParadigm_AttestedAndPredicted(t *testing.T) {
 		}
 	})
 
+	t.Run("Sindarin long ú/û i-affection preserves non-final ú (círdúnad -> círdúnaid, Dúnadan -> Dúnedain) and shifts final û -> ui", func(t *testing.T) {
+		p, err := BuildParadigm(idx, ParadigmOptions{
+			Word:     "círdúnad",
+			Language: "ns",
+			Speech:   "n",
+		})
+		if err != nil {
+			t.Fatalf("BuildParadigm(círdúnad) err: %v", err)
+		}
+		pl, ok := findPredicted(p.PredictedForms, "plural")
+		if !ok || pl.Value != "círdúnaid" {
+			t.Errorf("círdúnad plural = %+v, want círdúnaid", pl)
+		}
+
+		// Direct unit check on sindarinIAffectionPlural against attested Eldamo forms.
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{"dúnadan", "dúnedain"},
+			{"úgarth", "úgerth"},
+			{"mûl", "muil"},
+			{"fû", "fui"},
+		} {
+			if got := sindarinIAffectionPlural(tc.in); got != tc.want {
+				t.Errorf("sindarinIAffectionPlural(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("missing ID returns Found=false cleanly; missing both ID and word errors", func(t *testing.T) {
 		p, err := BuildParadigm(idx, ParadigmOptions{ID: "999999999999"})
 		if err != nil || p.Found {

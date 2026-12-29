@@ -437,7 +437,7 @@ func sindarinIAffectionPlural(word string) string {
 		isFinal := i == lastIdx
 		switch nuc {
 		case "a":
-			if isFinal && s.Coda != "" {
+			if isFinal && (len([]rune(s.Coda)) == 1 || isSingleConsonant(s.Coda, "s")) {
 				b.WriteString("ai")
 			} else {
 				b.WriteString("e")
@@ -464,9 +464,9 @@ func sindarinIAffectionPlural(word string) string {
 			b.WriteString("y")
 		case "ú", "û":
 			if isFinal {
-				b.WriteString("ŷ")
+				b.WriteString("ui")
 			} else {
-				b.WriteString("y")
+				b.WriteString(nuc)
 			}
 		case "e":
 			if isFinal && len(syls) == 1 {
@@ -538,7 +538,7 @@ func buildSindarinNounParadigm(idx *index.Index, entry *index.FlatWord, res *Mor
 	res.PredictedForms = append(res.PredictedForms, PredictedForm{
 		Form:  "plural",
 		Value: pluralVal,
-		Rule:  "Sindarin i-affection plural (final a→ai, o→y, u→y, ai→î, e→i/î; non-final a/o→e).",
+		Rule:  "Sindarin i-affection plural (final a→ai, o→y, u→y, ú/û→ui, ai→î, e→i/î; non-final a/o→e, ú/û preserved).",
 		Note:  pluralNote,
 	})
 
