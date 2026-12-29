@@ -14,7 +14,7 @@ Both protocols are mounted on the same `net/http` mux, gated by the **same OAuth
 
 The server is designed for portability and serverless agility: it can be run locally as a native desktop service via either the prebuilt binaries or built from source, or deployed securely as a multi-user, OAuth-gated remote server on Google Cloud Run.
 
-This repository bundles the **MCP Server**, the **A2A agent surface**, and four **Linguistic Agent Skills** for Tolkien linguistic tasks (translation, name generation, neologism composition, and etymology diagramming).
+This repository bundles the **MCP Server** (12 tools), the **A2A agent surface**, and seven **Linguistic Agent Skills** for Tolkien linguistic tasks (translation, name generation, neologism composition & review, etymology diagramming, diachronic sound-law tracing, and semantic field mapping).
 
 It features a secure, modern (2026-standard) **OAuth 2.1 Authentication Layer** utilizing **Client ID Metadata Documents (CIMD)**, **RFC 7591 Dynamic Client Registration (DCR)**, **Firebase Auth**, and **GCP Cloud Run**.
 
@@ -57,22 +57,40 @@ The server exposes specialized tools, workflow prompts, read-only resources (inc
 ### 🛠️ Tools
 
 1. **`enquire_lexicon`** (*Title:* "Search Lexicon")
-   * Performs diacritic-folded, relevance-ranked Tolkien linguistic search across prefix spellings, glosses, and notes, returning compact top-N summaries (default `20`, max `50`) plus the exact unfiltered `total` count. Call `get_word_details(id)` or read `eldamo://word/{id}` for complete verbatim Eldamo notes and citations.
-   * **Arguments:** `query` (required), `language` (dataset enum + aliases like `quenya`/`sindarin`), `speech` (dataset enum + aliases like `noun`/`verb`), `category` (Eldamo semantic taxonomy code, e.g. `PW_SR`), `limit` (optional, default `20`, max `50`)
-2. **`get_word_details`** (*Title:* "Word Details")
+   * Performs diacritic-folded, relevance-ranked Tolkien linguistic search across prefix spellings, glosses, and notes, returning compact top-N summaries (default `20`, max `50`) plus exact `total` and `has_more` pagination metadata. Supports `include_neo`, comma-separated multi-language filters (e.g., `"q,nq"`, `"s,t"`), `search_in` (`"all"`, `"head"`, `"notes"`), and linear-time Go RE2 `regex` sweeps with `match_snippet` excerpts.
+   * **Arguments:** `query`, `language`, `include_neo`, `speech`, `category`, `search_in`, `regex`, `limit`, `offset`
+2. **`semantic_search_lexicon`** (*Title:* "Conceptual Semantic Search", conditional when vector sidecar & Vertex AI project are configured)
+   * Pure-Go quantized `768d int8` (`ELDV v1`) conceptual & poetic meaning search with RRF (`k=60`) hybrid fusion, era-tier tiebreaker, and default non-lexical/unglossed filtering — ideal for metaphorical neologism discovery where exact keywords return zero hits.
+   * **Arguments:** `query` (required), `language`, `include_neo`, `speech`, `category`, `hybrid` (default `true`), `limit` (default `10`, max `30`)
+3. **`get_word_details`** (*Title:* "Word Details")
    * Fetches complete linguistic metadata and cleaned etymology notes for an entry (omitting redundant raw HTML notes).
    * **Arguments:** `id` (required page-id)
-3. **`get_derivations`** (*Title:* "Derivation Tree")
-   * Explores the genealogical evolution of words (`"ancestors"` or `"descendants"`).
+4. **`batch_get_word_details`** (*Title:* "Batch Word Details")
+   * Fetches full or field-masked Eldamo details for up to 20 page IDs in a single MCP round-trip.
+   * **Arguments:** `ids` (1–20 page-ids), `fields` (optional validated projection mask)
+5. **`get_cognates`** (*Title:* "Cross-Branch Cognates")
+   * Walks ancestor chains to shared primitive stems/roots and returns grouped sibling reflexes across Quenya, Sindarin, Telerin, Adûnaic, and earlier eras (e.g., `Q. cirya¹` ↔ `S. cair`).
+   * **Arguments:** `id` (required page-id), `language` (single code or comma-separated list like `"s,ns,t,ad"`), `include_neo`, `max_per_language`
+6. **`search_phonetic_rules`** (*Title:* "Phonetic Sound-Law Rules")
+   * Structured search over Eldamo's 520+ historical sound-change rules by `from`/`to` sound patterns (with `{...}` phoneme-class expansion and multi-stage summary recall), `language`, positional `context` (`"initial"`, `"medial"`, `"final"`, `"cluster"`), and prose `query`.
+   * **Arguments:** `from`, `to`, `language`, `include_neo`, `context`, `query`, `limit`
+7. **`check_phonotactics`** (*Title:* "Check Elvish Phonotactics")
+   * Deterministic pure-Go Quenya & Sindarin validator checking exact/diacritic-folded headword collisions, Quenya TaN-RuSeL finals, illegal clusters, Sindarin soft mutation & nasal-blocked exceptions, polysyllabic vowel shortening, primary-verb gerund fit (`-ed¹` vs `-ad¹`), and Appendix E syllables, primary stress, and canonical IPA grounded in verified Eldamo rule IDs.
+   * **Arguments:** `word` (required), `language` (`q`/`nq`/`quenya` or `s`/`ns`/`sindarin`), `elements` (optional page-IDs or headwords)
+8. **`get_morphological_paradigm`** (*Title:* "Morphological Paradigm")
+   * Combines attested Eldamo inflections and oblique stems (extracted from `eldamo-data.xml`) with deterministic Quenya & Sindarin paradigm forms (noun plurals, class plurals, duals, genitives, soft mutation, and primary vs derived A-stem verb gerunds/participles) for attested IDs or unattested candidate coinages.
+   * **Arguments:** `id`, `word`, `language`, `speech`, `stem`
+9. **`get_derivations`** (*Title:* "Derivation Tree")
+   * Explores the genealogical evolution of words (`"ancestors"` or `"descendants"`) across both diachronic derivations and compound element links.
    * **Arguments:** `id` (required page-id), `direction` (`"descendants"` or `"ancestors"`)
-4. **`get_root_anchors`** (*Title:* "Root Anchors")
-   * Retrieves proper names (characters, places, stars, weapons) derived from a root ID.
-   * **Arguments:** `id` (required page-id)
-5. **`get_etymology_graph`** (*Title:* "Etymology Lineage Graph")
-   * Traverses a bounded multi-hop diachronic etymology DAG for one or more seed page IDs, returning structured JSON and/or a semantic Graphviz DOT skeleton compatible with the bundled Mithlond theme.
-   * **Arguments:** `ids` (required list of page-ids), `direction` (`"ancestors"`, `"descendants"`, `"both"`), `max_depth`, `format` (`"json"`, `"dot"`, `"both"`), `title`
-6. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional, requires `audio:generate` scope)
-   * Synthesizes audio pronunciation via Kokoro-based G2P/TTS when `ELVISH_TTS_URL` is set (`language` supports `quenya`/`sindarin` and Eldamo codes `q`/`nq`/`s`/`ns`).
+10. **`get_root_anchors`** (*Title:* "Root Anchors")
+    * Retrieves proper names (characters, places, stars, weapons) recursively derived from a root or base word ID.
+    * **Arguments:** `id` (required page-id)
+11. **`get_etymology_graph`** (*Title:* "Etymology Lineage Graph")
+    * Traverses a bounded multi-hop diachronic etymology DAG for one or more seed page IDs, returning structured JSON and/or a semantic Graphviz DOT skeleton compatible with the bundled Mithlond theme (`class="invoke cat-*"` for compound elements, single-row legend).
+    * **Arguments:** `ids` (required list of page-ids), `direction` (`"ancestors"`, `"descendants"`, `"both"`), `max_depth`, `format` (`"json"`, `"dot"`, `"both"`), `title`
+12. **`render_elvish_audio`** (*Title:* "Pronounce Elvish", conditional when `ELVISH_TTS_URL` is set)
+    * Synthesizes audio pronunciation via Kokoro-based G2P/TTS (`audio:generate` scope), or computes offline, outage-proof Appendix E canonical IPA, Kokoro phonemes, syllables, and primary stress locally when `ipa_only=true` (`lexicon:read` or `audio:generate` scope).
 
 ### 📝 Prompts & Completions
 Standard MCP workflow prompts sharing single-source instructions with our A2A skills and `skills/` directory, backed by an MCP `CompletionHandler` for language and word-prefix suggestions:
@@ -140,6 +158,15 @@ This repository bundles specialized linguistic agent skills within the `skills/`
 
 ### 4. `etymology-diagram`
 * **TL;DR:** Queries `get_etymology_graph` and renders publication-grade etymology diagrams (SVG/PNG/WebP) using the bundled Apache-2.0 **Mithlond Graphviz** theme (`skills/etymology-diagram/scripts/mithlond.gvpr` + `render.sh`, supporting light and dark palettes).
+
+### 5. `neologism-review`
+* **TL;DR:** Audits community Neo-Elvish proposals side-by-side against fresh Practical/Poetic coinages on the 100-point rubric, checking phonotactics hard gates (`check_phonotactics`), suffix-class fit (`-ed¹` vs `-ad¹`), era-tier blending, and word-family completeness.
+
+### 6. `sound-law-trace`
+* **TL;DR:** Traces Primitive Elvish → Ancient Quenya / Old Sindarin → Quenya / Sindarin derivations step-by-step with verified Eldamo phonetic-rule IDs, explicitly surfacing competing historical strata (e.g., OP1/OP2 `sr > ss` vs `sr > zr > rr`, AQ `zm > mm` vs Ñoldorin `rm`) and manuscript chronologies.
+
+### 7. `semantic-field-mapper`
+* **TL;DR:** Pre-coining semantic gap & synonym explorer when a direct English headword returns zero hits — decomposes concepts into semantic clusters using `semantic_search_lexicon`, surveys existing VLDS/NQNT prior art via `include_neo=true`, and verifies cross-branch cognates before coining.
 
 ### 🧩 Agent Plugins Specification v1.0.0
 This repository is packaged as a conformant **[Agent Plugin](https://agent-plugins.org)**:

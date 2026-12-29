@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	eldamoServerVersion      = "0.3.0"
+	eldamoServerVersion      = "0.4.0"
 	eldamoWebsiteURL         = "https://candir.mithlond.com"
 	eldamoWordResourcePrefix = "eldamo://word/"
 	eldamoWordURITemplate    = "eldamo://word/{id}"

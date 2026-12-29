@@ -101,7 +101,7 @@ curl -s http://127.0.0.1:8099/.well-known/agent-card.json | jq '{version, skills
 **Expect:**
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "skills": ["name-generate", "neologism", "translate", "echo"],
   "securitySchemes": ["mithlond-oauth"]
 }
@@ -117,7 +117,7 @@ curl -s https://candir.mithlond.com/.well-known/agent-card.json | jq '.supported
 Via `a2acli`:
 ```bash
 a2acli discover --service-url http://127.0.0.1:8099
-# Expect: version 0.3.0, all four skills, Security: mithlond-oauth
+# Expect: version 0.4.0, all four skills, Security: mithlond-oauth
 ```
 
 ---
