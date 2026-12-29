@@ -410,12 +410,26 @@ func isNonLexicalSpeech(speech string) bool {
 	}
 }
 
+func isEmptyOrUnglossed(s string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	return trimmed == "" || trimmed == "[unglossed]" || trimmed == "unglossed"
+}
+
+// isUnglossedWord reports whether w lacks both an attested gloss and an ngloss.
+// Multilingual embedding models can mis-embed unglossed Elvish forms using real-world
+// homographs (e.g., Q. finca² matching Spanish "finca" for "farm"), so semantic
+// search excludes them by default while exact enquire_lexicon keeps them findable.
+func isUnglossedWord(w *FlatWord) bool {
+	return isEmptyOrUnglossed(w.Gloss) && isEmptyOrUnglossed(w.NGloss)
+}
+
 // VectorSearchOptions configures semantic and RRF hybrid lexicon retrieval.
 type VectorSearchOptions struct {
 	Languages         []string // Optional resolved language codes
 	Speech            string   // Optional resolved part-of-speech code
 	Category          string   // Optional normalized category code
 	IncludeNonLexical bool     // When false (default), excludes grammar/phonetic-rule/phoneme entries unless Speech selects one
+	IncludeUnglossed  bool     // When false (default), excludes [unglossed] entries lacking gloss/ngloss
 	Hybrid            bool     // Fuse deterministic keyword matches with semantic similarity via RRF (k=60)
 	Limit             int      // Max results to return (default 10, max 30)
 }
@@ -463,6 +477,9 @@ func (idx *Index) SemanticSearch(vi *VectorIndex, query string, queryVec []float
 			return false
 		}
 		if !allowNonLexical && isNonLexicalSpeech(w.Speech) {
+			return false
+		}
+		if !opts.IncludeUnglossed && isUnglossedWord(w) {
 			return false
 		}
 		if len(langSet) > 0 && !langSet[strings.ToLower(w.Language)] {

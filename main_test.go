@@ -141,9 +141,9 @@ func TestIntegrationServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to list resources: %v", err)
 	}
-	// 2 eldamo:// static resources + 6 embedded skill:// files (4 SKILL.md + mithlond.gvpr + render.sh).
-	if len(resourcesResult.Resources) != 8 {
-		t.Errorf("cs.ListResources() count = %d, want 8 (2 eldamo:// + 6 skill://)", len(resourcesResult.Resources))
+	// 2 eldamo:// static resources + 7 embedded skill:// files (5 SKILL.md + mithlond.gvpr + render.sh).
+	if len(resourcesResult.Resources) != 9 {
+		t.Errorf("cs.ListResources() count = %d, want 9 (2 eldamo:// + 7 skill://)", len(resourcesResult.Resources))
 	}
 	readCardRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "eldamo://agent-card"})
 	if err != nil {
@@ -992,7 +992,7 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 		t.Errorf("server/discover extensions[%q] = %v, want directoryRead=true", mcpskills.ExtensionID, skillsExt)
 	}
 
-	// 2. skills/list returns all 4 skills with resultType="complete" and 1h public cacheability.
+	// 2. skills/list returns all 5 skills with resultType="complete" and 1h public cacheability.
 	_, listRaw := postRPC(2, "skills/list", map[string]any{"_meta": v26Meta}, "")
 	listRes := requireResult("skills/list", listRaw)
 	if listRes["resultType"] != "complete" {
@@ -1003,8 +1003,8 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 			listRes["ttlMs"], listRes["cacheScope"], eldamoResourceCacheTTLMs)
 	}
 	skillList := listRes["skills"].([]any)
-	if len(skillList) != 4 {
-		t.Fatalf("skills/list count = %d, want 4", len(skillList))
+	if len(skillList) != 5 {
+		t.Fatalf("skills/list count = %d, want 5", len(skillList))
 	}
 
 	// 2b. Regression (mcpkit v0.2.4): skills/list omitting "params" must not panic
@@ -1043,8 +1043,8 @@ func TestSEP2640SkillsExtension(t *testing.T) {
 		t.Fatalf("unmarshal bare skills/list (%q) failed: %v", bareBuf.String(), err)
 	}
 	bareRes := requireResult("skills/list(bare)", bareOut)
-	if got := len(bareRes["skills"].([]any)); got != 4 {
-		t.Fatalf("skills/list(bare) count = %d, want 4", got)
+	if got := len(bareRes["skills"].([]any)); got != 5 {
+		t.Fatalf("skills/list(bare) count = %d, want 5", got)
 	}
 
 	// 3. skills/get returns skill://etymology-diagram/SKILL.md and -32602 for unknown URI.

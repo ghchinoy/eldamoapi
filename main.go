@@ -688,6 +688,25 @@ func semanticSearchLexiconHandler(ctx context.Context, req *mcp.CallToolRequest,
 		hybrid = *args.Hybrid
 	}
 
+	var filters []string
+	if len(resolvedLangs) > 0 {
+		filters = append(filters, fmt.Sprintf("languages=%q", strings.Join(resolvedLangs, ",")))
+	}
+	if args.IncludeNeo {
+		filters = append(filters, "include_neo=true")
+	}
+	if resolvedSpeech != "" {
+		filters = append(filters, fmt.Sprintf("speech=%q", resolvedSpeech))
+	}
+	if resolvedCat != "" {
+		filters = append(filters, fmt.Sprintf("category=%q", resolvedCat))
+	}
+	filters = append(filters, fmt.Sprintf("hybrid=%v", hybrid))
+	if args.Limit > 0 {
+		filters = append(filters, fmt.Sprintf("limit=%d", args.Limit))
+	}
+	log.Printf("[Tool Call] semantic_search_lexicon: query=%q (filters: %s)", query, strings.Join(filters, ", "))
+
 	tEmb := time.Now()
 	qVec, cacheHit, err := queryEmbedder.EmbedQuery(ctx, query)
 	embedMs := time.Since(tEmb).Milliseconds()
@@ -721,6 +740,10 @@ func semanticSearchLexiconHandler(ctx context.Context, req *mcp.CallToolRequest,
 
 	slog.Info("mcp semantic search completed",
 		"event", "mcp_semantic_search",
+		"query", query,
+		"languages", strings.Join(resolvedLangs, ","),
+		"speech", resolvedSpeech,
+		"category", resolvedCat,
 		"hybrid", hybrid,
 		"cache_hit", cacheHit,
 		"embedding_ms", embedMs,

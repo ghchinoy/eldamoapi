@@ -35,7 +35,7 @@ To ensure utmost authenticity, apply these advanced structural protocols:
 
 ### B. The Anchorage Protocol
 *   **Rule:** Every proposed root must be anchored to attested names or proper nouns.
-*   **Method:** Invoke the MCP tool `get_root_anchors` using the base root's unique page ID. Review character, place, or constellation names (e.g., Sador's nickname *Labadal* "Hopafoot") to justify the phonetic and grammatical behavior of the proposed root.
+*   **Method:** Invoke the MCP tool `get_root_anchors` using the base root's unique page ID. Because `get_root_anchors` traverses full structured Eldamo `<deriv>` and compound `<element>` lineages, it surfaces attested character, place, and constellation names directly (e.g., `√PEL` → *Pelennor*, *Pelargir*; `√MBAR` → *Eldamar*; `ᴹ√KEM` → *Kementári*, *Cemendur*; `√KIR` → *Círdan*, *Ciryatan*; Sador's nickname *Labadal*) to justify the phonetic and grammatical behavior of the proposed root.
 
 ### C. The Resistance vs. Complexity Matrix
 *   **Rule:** Audit the exact nature of the concept's difficulty:
@@ -70,10 +70,12 @@ When joining words in Sindarin, you must handle consonant clashes and mutations:
 ## 4. Construction Workflow
 
 1.  **Etymological Root Search & Historical Pathing:**
-    *   Use `enquire_lexicon` to find core primitive roots (e.g., √YAB for "fruit", √KEM for "earth").
+    *   Use `enquire_lexicon` to find core primitive roots (e.g., √YAB for "fruit", √KEM for "earth") and exact Elvish headwords.
+    *   **Conceptual & metaphorical discovery:** When a modern or poetic concept returns 0 direct hits in `enquire_lexicon` (e.g., `"melancholy sunset"`, `"shipbuilder of the western havens"`, `"library catalog"`), invoke **`semantic_search_lexicon`** (when available; uses RRF hybrid fusion + era-tier ranking by default) to discover adjacent roots, stems, and Neo-Elvish prior art in one call.
     *   **Check Neo-Elvish prior art before coining:** `language: "q"` / `"quenya"` and `"s"` / `"sindarin"` filter strictly to Tolkien's late-period corpus and omit fan/Neo-Elvish entries (`nq`, `ns`). Pass `include_neo: true` (or `language: "q,nq"` / `"s,ns"`, or omit `language`) when checking whether a community neologism already exists!
     *   Use `search_in: "notes"` with `regex: true` when verifying phonological sound-change rules (e.g. `\[sr\]`) or buried compound mentions across prose notes.
     *   Reconstruct step-by-step: `Root (e.g., √PAR) -> Primitive (e.g., *parmā) -> Quenya/Sindarin Child (e.g., parma/parf)`.
+    *   *(Auditing community/Discord proposals alongside fresh coinages? See the companion **`neologism-review`** skill.)*
 2.  **Word-Family Expansion:**
     *   Do not stop at a single noun. Proactively expand the neologism into its relevant word-family:
         *   **Noun:** (The thing/agent, e.g., *Yaváno*)

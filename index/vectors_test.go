@@ -11,22 +11,25 @@ func TestVectorIndex_RoundTripValidationAndSearch(t *testing.T) {
 {"id":"102","word":"aith","language":"g","speech":"n","gloss":"sword"}
 {"id":"103","word":"silme","language":"q","speech":"n","gloss":"starlight"}
 {"id":"104","word":"sr-rule","language":"aq","speech":"phonetic-rule","gloss":"[sr] became [ss]"}
+{"id":"105","word":"finca²","language":"q","speech":"n","gloss":"[unglossed]"}
 `)
 	idx, err := NewIndex(fixture)
 	if err != nil {
 		t.Fatalf("NewIndex failed: %v", err)
 	}
 
-	ids := []uint64{101, 102, 103, 104}
+	ids := []uint64{101, 102, 103, 104, 105}
 	// 8-dim synthetic unit-like vectors:
 	// 101 (q.macil) & 102 (g.aith) both align on axis 0 (sword concept)
 	// 103 (q.silme) aligns on axis 1 (starlight concept)
-	// 104 (phonetic-rule) aligns on axis 0 (should be filtered out by default)
+	// 104 (phonetic-rule) aligns on axis 0 (excluded by default)
+	// 105 (q.finca² [unglossed]) aligns on axis 0 (excluded by default — Spanish homograph quirk)
 	raw := []float32{
 		0.98, 0.05, 0, 0, 0, 0, 0, 0, // 101 q.macil
 		0.99, 0.01, 0, 0, 0, 0, 0, 0, // 102 g.aith (slightly higher raw cosine, lower era)
 		0.05, 0.99, 0, 0, 0, 0, 0, 0, // 103 q.silme
 		1.00, 0.00, 0, 0, 0, 0, 0, 0, // 104 aq.sr-rule (non-lexical)
+		1.00, 0.00, 0, 0, 0, 0, 0, 0, // 105 q.finca² ([unglossed])
 	}
 	meta := VectorMeta{
 		EldamoVersion:  "0.8.14",
@@ -43,7 +46,7 @@ func TestVectorIndex_RoundTripValidationAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadVectorIndexGzip error: %v", err)
 	}
-	if vi.Count() != 4 || vi.Dims != 8 || vi.Quant != QuantInt8 {
+	if vi.Count() != 5 || vi.Dims != 8 || vi.Quant != QuantInt8 {
 		t.Fatalf("loaded VectorIndex = count:%d dims:%d quant:%d", vi.Count(), vi.Dims, vi.Quant)
 	}
 
@@ -62,7 +65,7 @@ func TestVectorIndex_RoundTripValidationAndSearch(t *testing.T) {
 		t.Error("expected dim mismatch error")
 	}
 
-	// Pure semantic search on axis 0: excludes phonetic-rule (104) by default,
+	// Pure semantic search on axis 0: excludes phonetic-rule (104) AND [unglossed] (105) by default,
 	// and gentle era-tier boost lifts Late Quenya q.macil (101) above Gnomish g.aith (102).
 	qAxis0 := []float32{1, 0, 0, 0, 0, 0, 0, 0}
 	semHits, err := idx.SemanticSearch(vi, "", qAxis0, VectorSearchOptions{Hybrid: false, Limit: 5})
@@ -70,13 +73,19 @@ func TestVectorIndex_RoundTripValidationAndSearch(t *testing.T) {
 		t.Fatalf("SemanticSearch error: %v", err)
 	}
 	if len(semHits) != 3 {
-		t.Fatalf("expected 3 lexical hits (excluding phonetic-rule 104), got %d", len(semHits))
+		t.Fatalf("expected 3 glossed lexical hits (excluding phonetic-rule 104 and unglossed 105), got %d", len(semHits))
 	}
 	if semHits[0].Word.ID != "101" {
 		t.Errorf("top semantic hit = %s (%s.%s), want 101 (q.macil via era boost)", semHits[0].Word.ID, semHits[0].Word.Language, semHits[0].Word.Word)
 	}
 	if math.Abs(float64(semHits[0].Similarity-1.0)) > 0.05 {
 		t.Errorf("q.macil similarity = %v, want ~1.0", semHits[0].Similarity)
+	}
+
+	// Opting into IncludeUnglossed surfaces 105.
+	withUnglossed, err := idx.SemanticSearch(vi, "", qAxis0, VectorSearchOptions{Hybrid: false, IncludeUnglossed: true, Limit: 5})
+	if err != nil || len(withUnglossed) != 4 {
+		t.Fatalf("IncludeUnglossed search = %d hits (err=%v), want 4", len(withUnglossed), err)
 	}
 
 	// Explicitly requesting speech="phonetic-rule" includes 104.

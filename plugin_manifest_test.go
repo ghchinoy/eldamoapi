@@ -250,6 +250,7 @@ func TestEmbeddedSkills_NonEmpty(t *testing.T) {
 	wantSkills := []string{
 		"tolkien-translation",
 		"neologism-builder",
+		"neologism-review",
 		"tolkien-name-generator",
 		"etymology-diagram",
 	}
