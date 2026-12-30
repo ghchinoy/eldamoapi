@@ -1839,18 +1839,39 @@ func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
 		authEndpoint = "https://www.mithlond.com/mcp-auth"
 	}
 
-	// Build OAuth 2.1 Server Metadata
-	metadata := map[string]any{
-		"issuer":                                baseURL,
-		"authorization_endpoint":                authEndpoint,
-		"token_endpoint":                        fmt.Sprintf("%s/api/oauth/token", baseURL),
-		"registration_endpoint":                 fmt.Sprintf("%s/api/oauth/register", baseURL),
-		"service_documentation":                 "https://github.com/ghchinoy/eldamoapi",
-		"client_id_metadata_document_supported": true,
-		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":      []string{"S256"},
-		"token_endpoint_auth_methods_supported": []string{"none"},
+	// Build typed OAuth 2.1 Authorization Server Metadata (RFC 8414).
+	// Note: go-sdk's oauthex.AuthServerMeta omits `omitempty` on jwks_uri, which
+	// would emit `"jwks_uri":""` and fail strict Zod URL validation in TypeScript
+	// MCP clients, so we marshal a dedicated typed struct omitting unset optional
+	// URL fields.
+	type authServerMetadata struct {
+		Issuer                            string   `json:"issuer"`
+		AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+		TokenEndpoint                     string   `json:"token_endpoint"`
+		RegistrationEndpoint              string   `json:"registration_endpoint,omitempty"`
+		ServiceDocumentation              string   `json:"service_documentation,omitempty"`
+		ScopesSupported                   []string `json:"scopes_supported,omitempty"`
+		ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported,omitempty"`
+		ResponseTypesSupported            []string `json:"response_types_supported"`
+		GrantTypesSupported               []string `json:"grant_types_supported,omitempty"`
+		CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
+		TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	}
+	metadata := authServerMetadata{
+		Issuer:                baseURL,
+		AuthorizationEndpoint: authEndpoint,
+		TokenEndpoint:         fmt.Sprintf("%s/api/oauth/token", baseURL),
+		RegistrationEndpoint:  fmt.Sprintf("%s/api/oauth/register", baseURL),
+		ServiceDocumentation:  "https://github.com/ghchinoy/eldamoapi",
+		ScopesSupported: []string{
+			"lexicon:read", "audio:generate",
+			"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
+		},
+		ClientIDMetadataDocumentSupported: true,
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported:     []string{"S256"},
+		TokenEndpointAuthMethodsSupported: []string{"none"},
 	}
 
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -2622,8 +2643,9 @@ func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.
 }
 
 // runStdioMCPServer runs the Eldamo MCP server over a local stdio (or custom
-// mcp.Transport) channel with local bypass claims attached and all logs routed
-// strictly to stderr so stdout carries pure JSON-RPC frames.
+// mcp.Transport) channel via mcpkit/transport.RunStdio with local bypass claims
+// attached, telemetry.TransportStdio context, and all logs routed strictly to
+// stderr so stdout carries pure JSON-RPC frames.
 func runStdioMCPServer(ctx context.Context, t mcp.Transport) error {
 	server := createMCPServer()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -2631,7 +2653,10 @@ func runStdioMCPServer(ctx context.Context, t mcp.Transport) error {
 			return next(context.WithValue(ctx, claimsKey, bypassClaims), method, req)
 		}
 	})
-	return server.Run(ctx, t)
+	return transport.RunStdio(ctx, server, &transport.StdioOptions{
+		Logger:    telemetry.NewStderrLogger(),
+		Transport: t,
+	})
 }
 
 func main() {
@@ -2645,9 +2670,9 @@ func main() {
 
 	if *stdioMode {
 		// Stdio transport owns stdout exclusively for JSON-RPC frames; keep
-		// every diagnostic log strictly on stderr.
+		// every diagnostic log strictly on stderr via mcpkit/telemetry.
 		log.SetOutput(os.Stderr)
-		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		slog.SetDefault(telemetry.NewStderrLogger())
 
 		var (
 			wg       sync.WaitGroup

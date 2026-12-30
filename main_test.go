@@ -592,35 +592,78 @@ func TestSSRFBlocking(t *testing.T) {
 }
 
 func TestCIMDParsing(t *testing.T) {
-	// Start a local mock server that returns client metadata
-	mockMeta := ClientIDMetadata{
-		ClientID:     "http://localhost:9999/metadata.json", // IsLocal allows http
-		ClientName:   "Test AI Client",
-		RedirectURIs: []string{"http://localhost:8080/callback"},
-	}
-
-	// Dynamic handler to update ClientID to match dynamic port
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		mockMeta.ClientID = "http://" + r.Host + "/metadata.json"
-		_ = json.NewEncoder(w).Encode(mockMeta)
+	// Start an HTTPS mock server that serves valid CIMD metadata and test
+	// redirect/validation edge cases enforced by mcpkit/authutil.FetchCIMD.
+	var lastRawQuery string
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastRawQuery = r.URL.RawQuery
+		switch r.URL.Path {
+		case "/metadata.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ClientIDMetadata{
+				ClientID:     "https://" + r.Host + "/metadata.json",
+				ClientName:   "Test AI Client",
+				RedirectURIs: []string{"http://localhost:8080/callback"},
+			})
+		case "/redirect.json":
+			http.Redirect(w, r, "/metadata.json", http.StatusFound)
+		case "/bad-redirect-uri.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ClientIDMetadata{
+				ClientID:     "https://" + r.Host + "/bad-redirect-uri.json",
+				ClientName:   "Bad Redirect Client",
+				RedirectURIs: []string{"javascript:alert(1)"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer ts.Close()
 
-	// Inject test HTTP client cleanly instead of toggling a global SSRF flag.
+	// Inject the TLS test client cleanly (authutil.FetchCIMD copies it and
+	// disables redirects without mutating ts.Client()).
 	origClient := cimdHTTPClient
 	cimdHTTPClient = ts.Client()
 	t.Cleanup(func() { cimdHTTPClient = origClient })
 
-	// Fetch and validate
-	meta, err := FetchAndValidateCIMD(context.Background(), ts.URL+"/metadata.json")
-	if err != nil {
-		t.Fatalf("Failed to fetch and validate CIMD: %v", err)
-	}
+	t.Run("valid HTTPS CIMD document without query mutation", func(t *testing.T) {
+		meta, err := FetchAndValidateCIMD(context.Background(), ts.URL+"/metadata.json")
+		if err != nil {
+			t.Fatalf("Failed to fetch and validate CIMD: %v", err)
+		}
+		if meta.ClientName != "Test AI Client" {
+			t.Errorf("Expected ClientName %q, got %q", "Test AI Client", meta.ClientName)
+		}
+		if lastRawQuery != "" {
+			t.Errorf("Expected unmodified CIMD URL query, got %q", lastRawQuery)
+		}
+	})
 
-	if meta.ClientName != "Test AI Client" {
-		t.Errorf("Expected ClientName %q, got %q", "Test AI Client", meta.ClientName)
-	}
+	t.Run("rejects HTTP redirects on CIMD endpoint", func(t *testing.T) {
+		if _, err := FetchAndValidateCIMD(context.Background(), ts.URL+"/redirect.json"); err == nil {
+			t.Fatal("Expected redirect on CIMD endpoint to be rejected")
+		}
+	})
+
+	t.Run("rejects invalid redirect_uri inside CIMD document", func(t *testing.T) {
+		if _, err := FetchAndValidateCIMD(context.Background(), ts.URL+"/bad-redirect-uri.json"); err == nil {
+			t.Fatal("Expected invalid javascript: redirect_uri in CIMD document to be rejected")
+		}
+	})
+
+	t.Run("rejects non-HTTPS, fragment, root-only, and dot-segment CIMD URLs", func(t *testing.T) {
+		invalidURLs := []string{
+			"http://localhost:9999/metadata.json",
+			"https://client.example.com/",
+			"https://client.example.com/metadata.json#frag",
+			"https://client.example.com/a/../metadata.json",
+		}
+		for _, raw := range invalidURLs {
+			if _, err := FetchAndValidateCIMD(context.Background(), raw); err == nil {
+				t.Errorf("Expected invalid CIMD URL %q to be rejected", raw)
+			}
+		}
+	})
 }
 
 func TestJWTGenerationAndValidation(t *testing.T) {

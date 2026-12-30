@@ -10,11 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -122,7 +120,10 @@ func initFirebase() {
 }
 
 var (
-	cimdHTTPClient   = netsec.SafeHTTPClient()
+	// cimdHTTPClient overrides authutil.FetchCIMD's default pooled, SSRF-safe,
+	// redirect-blocking client in unit tests. Nil in production so authutil
+	// uses its own pooled netsec.SafeHTTPClient with redirects disabled.
+	cimdHTTPClient   *http.Client
 	trustedProxyHops int
 )
 
@@ -132,75 +133,20 @@ func SafeHTTPClient() *http.Client {
 	return netsec.SafeHTTPClient()
 }
 
-type ClientIDMetadata struct {
-	ClientID     string   `json:"client_id"`
-	ClientName   string   `json:"client_name"`
-	RedirectURIs []string `json:"redirect_uris"`
-	JWKSUri      string   `json:"jwks_uri,omitempty"`
-}
+// ClientIDMetadata aliases mcpkit/authutil.ClientMetadata for both CIMD and
+// RFC 7591 DCR clients.
+type ClientIDMetadata = authutil.ClientMetadata
 
-// FetchAndValidateCIMD fetches the client metadata document and validates it dynamically.
+// FetchAndValidateCIMD fetches and validates an OAuth Client ID Metadata
+// Document via mcpkit/authutil.FetchCIMD, enforcing HTTPS-only CIMD URLs
+// (no fragments, userinfo, or dot-segments), blocking HTTP redirects, capping
+// response size at authutil.MaxCIMDResponseBytes, verifying self-referential
+// client_id equality, and validating every declared redirect_uri format.
 func FetchAndValidateCIMD(ctx context.Context, clientIDUrl string) (*ClientIDMetadata, error) {
-	parsedURL, err := url.Parse(clientIDUrl)
-	if err != nil {
-		return nil, fmt.Errorf("invalid client ID URL format: %w", err)
-	}
-
-	// Force HTTPS to guarantee transport encryption and verify TLS certificates
-	// Exception for localhost/loopback during local testing
-	isLocal := parsedURL.Hostname() == "localhost" || parsedURL.Hostname() == "127.0.0.1"
-	if parsedURL.Scheme != "https" && !isLocal {
-		return nil, errors.New("client ID URL must use secure https scheme")
-	}
-
-	// Append a dynamic query parameter to completely bypass any GFE/outbound intermediate caches
-	cacheSep := "?"
-	if strings.Contains(clientIDUrl, "?") {
-		cacheSep = "&"
-	}
-	cacheBusterURL := fmt.Sprintf("%s%s_cb=%d", clientIDUrl, cacheSep, time.Now().UnixNano())
-
-	client := cimdHTTPClient
-	if client == nil {
-		client = netsec.SafeHTTPClient()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cacheBusterURL, nil)
+	meta, err := authutil.FetchCIMD(ctx, cimdHTTPClient, clientIDUrl)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Eldamo-MCP-Server-Auth/1.0")
-	// Prevent any caching of metadata retrieval
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch client metadata: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("received non-200 status from client domain: %d", resp.StatusCode)
-	}
-
-	var meta ClientIDMetadata
-	if err := json.NewDecoder(io.LimitReader(resp.Body, authutil.MaxCIMDResponseBytes)).Decode(&meta); err != nil {
-		return nil, fmt.Errorf("failed to parse metadata JSON: %w", err)
-	}
-
-	// Validation 1: Self-Referential Match
-	if meta.ClientID != clientIDUrl {
-		return nil, fmt.Errorf("client_id in document (%s) does not match fetched URL (%s)", meta.ClientID, clientIDUrl)
-	}
-
-	// Validation 2: Ensure redirect URIs exist
-	if len(meta.RedirectURIs) == 0 {
-		return nil, errors.New("metadata contains empty redirect_uris array")
-	}
-
 	return &meta, nil
 }
 
