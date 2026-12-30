@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +23,7 @@ import (
 	"github.com/ghchinoy/mcpkit/netsec"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 var (
@@ -121,9 +120,11 @@ func initFirebase() {
 
 var (
 	// cimdHTTPClient overrides authutil.FetchCIMD's default pooled, SSRF-safe,
-	// redirect-blocking client in unit tests. Nil in production so authutil
-	// uses its own pooled netsec.SafeHTTPClient with redirects disabled.
+	// redirect-blocking client in unit tests. Nil in production so
+	// FetchAndValidateCIMD uses cimdCache (bounded LRU + Cache-Control/ETag +
+	// singleflight over netsec.SafeHTTPClient).
 	cimdHTTPClient   *http.Client
+	cimdCache        = authutil.NewCIMDCache(nil)
 	trustedProxyHops int
 )
 
@@ -137,13 +138,20 @@ func SafeHTTPClient() *http.Client {
 // RFC 7591 DCR clients.
 type ClientIDMetadata = authutil.ClientMetadata
 
-// FetchAndValidateCIMD fetches and validates an OAuth Client ID Metadata
-// Document via mcpkit/authutil.FetchCIMD, enforcing HTTPS-only CIMD URLs
-// (no fragments, userinfo, or dot-segments), blocking HTTP redirects, capping
-// response size at authutil.MaxCIMDResponseBytes, verifying self-referential
-// client_id equality, and validating every declared redirect_uri format.
+// FetchAndValidateCIMD resolves and validates an OAuth Client ID Metadata
+// Document via mcpkit/authutil. In production it uses cimdCache (bounded O(1)
+// LRU, Cache-Control max-age / ETag revalidation, per-URL singleflight,
+// HTTPS-only URL checks, redirect blocking, and redirect_uri validation).
 func FetchAndValidateCIMD(ctx context.Context, clientIDUrl string) (*ClientIDMetadata, error) {
-	meta, err := authutil.FetchCIMD(ctx, cimdHTTPClient, clientIDUrl)
+	var (
+		meta authutil.ClientMetadata
+		err  error
+	)
+	if cimdHTTPClient != nil {
+		meta, err = authutil.FetchCIMD(ctx, cimdHTTPClient, clientIDUrl)
+	} else {
+		meta, err = cimdCache.Resolve(ctx, clientIDUrl)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -195,39 +203,30 @@ type ClientRegistrationResponse struct {
 	Scope                   string   `json:"scope,omitempty"`
 }
 
-// validateRedirectURIForRegistration enforces https, loopback http, or safe
-// RFC 8252 custom schemes via mcpkit/authutil for dynamically-registered URIs.
-func validateRedirectURIForRegistration(raw string) error {
-	if !authutil.IsValidRedirectURIFormat(raw) {
-		return fmt.Errorf("redirect_uri %q must be https, loopback http, or a valid RFC 8252 custom scheme", raw)
-	}
-	return nil
-}
-
-// buildClientRegistration validates an RFC 7591 request and produces the public
+// buildClientRegistration validates an RFC 7591 request via
+// mcpkit/authutil.ValidatePublicClientRegistration and produces the public
 // client registration response (no client_secret; token_endpoint_auth_method
 // "none"). It is deterministic except for the generated client_id and timestamp,
 // so it is unit-testable without Firestore.
 func buildClientRegistration(req *ClientRegistrationRequest) (*ClientRegistrationResponse, error) {
-	if len(req.RedirectURIs) == 0 {
-		return nil, errors.New("redirect_uris is required and must be non-empty")
+	if req == nil {
+		return nil, errors.New("registration request must not be nil")
 	}
-	if len(req.RedirectURIs) > maxRedirectURIs {
-		return nil, fmt.Errorf("too many redirect_uris (max %d)", maxRedirectURIs)
+	meta := &oauthex.ClientRegistrationMetadata{
+		RedirectURIs:            req.RedirectURIs,
+		ClientName:              req.ClientName,
+		GrantTypes:              req.GrantTypes,
+		ResponseTypes:           req.ResponseTypes,
+		TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+		Scope:                   req.Scope,
 	}
-	for _, uri := range req.RedirectURIs {
-		if err := validateRedirectURIForRegistration(uri); err != nil {
-			return nil, err
-		}
-	}
-
-	// Public (PKCE) authorization server: only "none" is supported.
-	authMethod := req.TokenEndpointAuthMethod
-	if authMethod == "" {
-		authMethod = "none"
-	}
-	if authMethod != "none" {
-		return nil, fmt.Errorf("unsupported token_endpoint_auth_method %q (only 'none' is supported)", authMethod)
+	err := authutil.ValidatePublicClientRegistration(meta, &authutil.PublicClientRegistrationOptions{
+		MaxRedirectURIs:      maxRedirectURIs,
+		AllowedGrantTypes:    []string{"authorization_code", "refresh_token"},
+		AllowedResponseTypes: []string{"code"},
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	grantTypes := req.GrantTypes
@@ -295,22 +294,14 @@ func handleClientRegistration(w http.ResponseWriter, r *http.Request) {
 	var req ClientRegistrationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		log.Printf("[DCR] Failed to decode registration request: %v", err)
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "Request body must be valid JSON client metadata",
-		})
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "Request body must be valid JSON client metadata")
 		return
 	}
 
 	reg, err := buildClientRegistration(&req)
 	if err != nil {
 		log.Printf("[DCR] Rejected registration: %v", err)
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":             "invalid_redirect_uri",
-			"error_description": err.Error(),
-		})
+		authutil.WriteOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 		return
 	}
 
@@ -331,16 +322,14 @@ func handleClientRegistration(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			log.Printf("[DCR] Firestore write failed: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "server_error",
-				"error_description": "Failed to persist client registration",
-			})
+			authutil.WriteOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to persist client registration")
 			return
 		}
 	}
 
 	log.Printf("[DCR] Registered public client %q (name=%q, %d redirect_uris)", reg.ClientID, reg.ClientName, len(reg.RedirectURIs))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(reg)
 }
@@ -397,33 +386,15 @@ type AuthCallbackPayload struct {
 }
 
 // isValidPKCEChallenge verifies that challenge is a well-formed RFC 7636 S256
-// base64url (unpadded) code challenge (43-128 URL-safe characters).
+// base64url (unpadded) code challenge via mcpkit/authutil.
 func isValidPKCEChallenge(challenge string) bool {
-	if len(challenge) < 43 || len(challenge) > 128 {
-		return false
-	}
-	for i := 0; i < len(challenge); i++ {
-		c := challenge[i]
-		isValid := (c >= 'A' && c <= 'Z') ||
-			(c >= 'a' && c <= 'z') ||
-			(c >= '0' && c <= '9') ||
-			c == '-' || c == '_'
-		if !isValid {
-			return false
-		}
-	}
-	return true
+	return authutil.IsValidPKCEChallenge(challenge)
 }
 
 // verifyPKCEVerifier validates an RFC 7636 S256 code_verifier against the
-// stored code_challenge using constant-time comparison.
+// stored code_challenge using constant-time comparison via mcpkit/authutil.
 func verifyPKCEVerifier(verifier, storedChallenge string) bool {
-	if verifier == "" || storedChallenge == "" {
-		return false
-	}
-	hash := sha256.Sum256([]byte(verifier))
-	computed := base64.RawURLEncoding.EncodeToString(hash[:])
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(storedChallenge)) == 1
+	return authutil.VerifyPKCEVerifier(verifier, storedChallenge)
 }
 
 // isVerifiedPreRegEmail returns the normalized non-empty email from Firebase
@@ -993,14 +964,12 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 	issuer := requestBaseURL(r)
 
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 
-	// Standard error helper
+	// Standard RFC 6749 §5.2 JSON error helper via mcpkit/authutil
 	oauthError := func(status int, errCode, desc string) {
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":             errCode,
-			"error_description": desc,
-		})
+		authutil.WriteOAuthError(w, status, errCode, desc)
 	}
 
 	switch grantType {
@@ -1209,6 +1178,20 @@ func handleTokenExchange(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeBearerAuthError emits an RFC 6750 / RFC 9728 WWW-Authenticate Bearer
+// challenge (safely quoted via mcpkit/authutil.FormatBearerChallenge) alongside
+// an RFC 6749 §5.2 JSON error body with Cache-Control: no-store.
+func writeBearerAuthError(w http.ResponseWriter, status int, errCode, challengeDesc, bodyDesc, scope, baseURL string) {
+	w.Header().Set("WWW-Authenticate", authutil.FormatBearerChallenge(authutil.BearerChallenge{
+		Realm:               "Mithlond",
+		Error:               errCode,
+		ErrorDescription:    challengeDesc,
+		Scope:               scope,
+		ResourceMetadataURL: baseURL + "/.well-known/oauth-protected-resource",
+	}))
+	authutil.WriteOAuthError(w, status, errCode, bodyDesc)
+}
+
 // oauthMiddleware is an HTTP middleware that intercepts requests, extracts the
 // signed stateless JWT access token, and verifies its signature and validity.
 // If AUTH_BYPASS is set to "true", authentication is disabled for local testing.
@@ -1244,20 +1227,10 @@ func oauthMiddleware(next http.Handler) http.Handler {
 			// bare HEAD /sse before each conversation turn). Log concisely; do
 			// NOT dump headers here as that produces noisy output on every probe.
 			log.Printf("[Auth] Rejected request %s %s: Missing access token", r.Method, r.URL.Path)
-			w.Header().Set("Content-Type", "application/json")
-			// Add standard WWW-Authenticate header to signal OAuth 2.1 authentication
-			// requirement. The resource_metadata parameter (RFC 9728) points clients
-			// to the Protected Resource Metadata document so they can discover the
-			// authorization server without dead-ending at a 404.
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-				`Bearer realm="Mithlond", error="unauthorized", error_description="Missing access token", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-				requestBaseURL(r),
-			))
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "unauthorized",
-				"error_description": "Missing access token in Authorization header or query parameter",
-			})
+			writeBearerAuthError(w, http.StatusUnauthorized, "unauthorized",
+				"Missing access token",
+				"Missing access token in Authorization header or query parameter",
+				"", requestBaseURL(r))
 			return
 		}
 
@@ -1280,32 +1253,20 @@ func oauthMiddleware(next http.Handler) http.Handler {
 				"user_agent", r.UserAgent(),
 				"error", err,
 			)
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-				`Bearer realm="Mithlond", error="invalid_token", error_description="The provided access token is invalid or expired", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-				requestBaseURL(r),
-			))
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "invalid_token",
-				"error_description": "The provided access token is invalid or expired",
-			})
+			writeBearerAuthError(w, http.StatusUnauthorized, "invalid_token",
+				"The provided access token is invalid or expired",
+				"The provided access token is invalid or expired",
+				"", requestBaseURL(r))
 			return
 		}
 
 		claims, ok := token.Claims.(jwt.MapClaims)
 		if !ok || claims["type"] != "access" {
 			log.Printf("[Auth] Rejected request %s %s: Token claims are invalid", r.Method, r.URL.Path)
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-				`Bearer realm="Mithlond", error="invalid_token", error_description="Invalid token type or claims", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-				requestBaseURL(r),
-			))
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "invalid_token",
-				"error_description": "Invalid token type or claims",
-			})
+			writeBearerAuthError(w, http.StatusUnauthorized, "invalid_token",
+				"Invalid token type or claims",
+				"Invalid token type or claims",
+				"", requestBaseURL(r))
 			return
 		}
 
@@ -1315,17 +1276,8 @@ func oauthMiddleware(next http.Handler) http.Handler {
 		valid, reason := validateUserRevocation(r.Context(), sub, tokenVersion)
 		if !valid {
 			log.Printf("[Auth] Rejected request %s %s for sub=%s: %s", r.Method, r.URL.Path, sub, reason)
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-				`Bearer realm="Mithlond", error="invalid_token", error_description="%s", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-				reason,
-				requestBaseURL(r),
-			))
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "invalid_token",
-				"error_description": reason,
-			})
+			writeBearerAuthError(w, http.StatusUnauthorized, "invalid_token",
+				reason, reason, "", requestBaseURL(r))
 			return
 		}
 
@@ -1347,16 +1299,10 @@ func oauthMiddleware(next http.Handler) http.Handler {
 					"audience", audClaims,
 					"expected_base_url", baseURL,
 				)
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-					`Bearer realm="Mithlond", error="invalid_token", error_description="Token audience does not match this resource", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-					baseURL,
-				))
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error":             "invalid_token",
-					"error_description": "Token audience does not match this resource",
-				})
+				writeBearerAuthError(w, http.StatusUnauthorized, "invalid_token",
+					"Token audience does not match this resource",
+					"Token audience does not match this resource",
+					"", baseURL)
 				return
 			}
 		}

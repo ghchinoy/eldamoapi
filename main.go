@@ -23,12 +23,12 @@ import (
 	"github.com/ghchinoy/eldamoapi/data"
 	"github.com/ghchinoy/eldamoapi/index"
 	"github.com/ghchinoy/eldamoapi/internal/phonology"
+	"github.com/ghchinoy/mcpkit/authutil"
 	"github.com/ghchinoy/mcpkit/netsec"
 	mcpskills "github.com/ghchinoy/mcpkit/skills"
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/google/jsonschema-go/jsonschema"
-	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
@@ -1821,65 +1821,29 @@ func corsMiddleware(next http.Handler) http.Handler {
 }
 
 func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	baseURL := requestBaseURL(r)
-	authEndpoint := strings.TrimSpace(os.Getenv("OAUTH_AUTHORIZATION_ENDPOINT"))
-	if authEndpoint == "" {
-		authEndpoint = "https://www.mithlond.com/mcp-auth"
-	}
-
-	// Build typed OAuth 2.1 Authorization Server Metadata (RFC 8414).
-	// Note: go-sdk's oauthex.AuthServerMeta omits `omitempty` on jwks_uri, which
-	// would emit `"jwks_uri":""` and fail strict Zod URL validation in TypeScript
-	// MCP clients, so we marshal a dedicated typed struct omitting unset optional
-	// URL fields.
-	type authServerMetadata struct {
-		Issuer                            string   `json:"issuer"`
-		AuthorizationEndpoint             string   `json:"authorization_endpoint"`
-		TokenEndpoint                     string   `json:"token_endpoint"`
-		RegistrationEndpoint              string   `json:"registration_endpoint,omitempty"`
-		ServiceDocumentation              string   `json:"service_documentation,omitempty"`
-		ScopesSupported                   []string `json:"scopes_supported,omitempty"`
-		ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported,omitempty"`
-		ResponseTypesSupported            []string `json:"response_types_supported"`
-		GrantTypesSupported               []string `json:"grant_types_supported,omitempty"`
-		CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
-		TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
-	}
-	metadata := authServerMetadata{
-		Issuer:                baseURL,
-		AuthorizationEndpoint: authEndpoint,
-		TokenEndpoint:         fmt.Sprintf("%s/api/oauth/token", baseURL),
-		RegistrationEndpoint:  fmt.Sprintf("%s/api/oauth/register", baseURL),
-		ServiceDocumentation:  "https://github.com/ghchinoy/eldamoapi",
-		ScopesSupported: []string{
-			"lexicon:read", "audio:generate",
-			"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
-		},
-		ClientIDMetadataDocumentSupported: true,
-		ResponseTypesSupported:            []string{"code"},
-		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
-		CodeChallengeMethodsSupported:     []string{"S256"},
-		TokenEndpointAuthMethodsSupported: []string{"none"},
-	}
-
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(metadata); err != nil {
-		log.Printf("Error encoding discovery metadata: %v", err)
-	}
+	authutil.AuthServerMetadataHandler(func(r *http.Request) *oauthex.AuthServerMeta {
+		baseURL := requestBaseURL(r)
+		authEndpoint := strings.TrimSpace(os.Getenv("OAUTH_AUTHORIZATION_ENDPOINT"))
+		if authEndpoint == "" {
+			authEndpoint = "https://www.mithlond.com/mcp-auth"
+		}
+		return &oauthex.AuthServerMeta{
+			Issuer:                baseURL,
+			AuthorizationEndpoint: authEndpoint,
+			TokenEndpoint:         fmt.Sprintf("%s/api/oauth/token", baseURL),
+			RegistrationEndpoint:  fmt.Sprintf("%s/api/oauth/register", baseURL),
+			ServiceDocumentation:  "https://github.com/ghchinoy/eldamoapi",
+			ScopesSupported: []string{
+				"lexicon:read", "audio:generate",
+				"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
+			},
+			ClientIDMetadataDocumentSupported: true,
+			ResponseTypesSupported:            []string{"code"},
+			GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+			CodeChallengeMethodsSupported:     []string{"S256"},
+			TokenEndpointAuthMethodsSupported: []string{"none"},
+		}
+	}).ServeHTTP(w, r)
 }
 
 // protectedResourceMetadataPrefix is the RFC 9728 well-known base path. Clients
@@ -1889,61 +1853,41 @@ func handleOAuthDiscovery(w http.ResponseWriter, r *http.Request) {
 const protectedResourceMetadataPrefix = "/.well-known/oauth-protected-resource"
 
 // handleProtectedResourceMetadata serves RFC 9728 (OAuth 2.0 Protected Resource
-// Metadata). Modern MCP clients (Gemini Spark, opencode) fetch this document to
-// discover which authorization server protects the resource BEFORE they reach
-// the RFC 8414 authorization-server metadata. It is public/unauthenticated per
-// the "public discovery, protected protocol" principle; the /sse and /a2a
-// endpoints it advertises remain JWT-gated by oauthMiddleware.
-//
-// Clients insert the resource path into the well-known path per RFC 9728
-// (e.g. GET /.well-known/oauth-protected-resource/sse), so we derive the
-// specific resource identifier from the path suffix and also answer the bare
-// /.well-known/oauth-protected-resource path.
+// Metadata) via mcpkit/authutil.ProtectedResourceMetadataHandler.
 func handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
+	authutil.ProtectedResourceMetadataHandler(func(r *http.Request) *oauthex.ProtectedResourceMetadata {
+		baseURL := requestBaseURL(r)
 
-	baseURL := requestBaseURL(r)
-
-	// Derive the specific resource identifier from any path suffix the client
-	// appended (e.g. "/sse" or "/a2a"). A bare or trailing-slash path maps to
-	// the base URL as the resource identifier.
-	resource := baseURL
-	scopes := []string{
-		"lexicon:read", "audio:generate",
-		"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
-	}
-	if suffix := strings.TrimPrefix(r.URL.Path, protectedResourceMetadataPrefix); suffix != "" && suffix != "/" {
-		resource = baseURL + suffix
-		switch {
-		case suffix == "/mcp" || suffix == "/sse":
-			scopes = []string{"lexicon:read", "audio:generate"}
-		case suffix == a2aBasePath || strings.HasPrefix(suffix, a2aBasePath+"/"):
-			scopes = []string{"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism"}
+		// Derive the specific resource identifier from any path suffix the client
+		// appended (e.g. "/sse" or "/a2a"). A bare or trailing-slash path maps to
+		// the base URL as the resource identifier.
+		resource := baseURL
+		scopes := []string{
+			"lexicon:read", "audio:generate",
+			"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism",
 		}
-	}
+		if suffix := strings.TrimPrefix(r.URL.Path, protectedResourceMetadataPrefix); suffix != "" && suffix != "/" {
+			resource = baseURL + suffix
+			switch {
+			case suffix == "/mcp" || suffix == "/sse":
+				scopes = []string{"lexicon:read", "audio:generate"}
+			case suffix == a2aBasePath || strings.HasPrefix(suffix, a2aBasePath+"/"):
+				scopes = []string{"agent:invoke", "skill:name-generate", "skill:translate", "skill:neologism"}
+			}
+		}
 
-	// Both /mcp, /sse (MCP), and /a2a (A2A) sit behind the same oauthMiddleware
-	// and are protected by the same authorization server (this host's RFC 8414
-	// document), so a single PRM shape describes every resource — "one token,
-	// both protocols".
-	handler := sdkauth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource:               resource,
-		AuthorizationServers:   []string{baseURL},
-		ScopesSupported:        scopes,
-		BearerMethodsSupported: []string{"header"},
-		ResourceName:           "Eldamo Elvish Lexicon",
-	})
-	handler.ServeHTTP(w, r)
+		// Both /mcp, /sse (MCP), and /a2a (A2A) sit behind the same oauthMiddleware
+		// and are protected by the same authorization server (this host's RFC 8414
+		// document), so a single PRM shape describes every resource — "one token,
+		// both protocols".
+		return &oauthex.ProtectedResourceMetadata{
+			Resource:               resource,
+			AuthorizationServers:   []string{baseURL},
+			ScopesSupported:        scopes,
+			BearerMethodsSupported: []string{"header"},
+			ResourceName:           "Eldamo Elvish Lexicon",
+		}
+	}).ServeHTTP(w, r)
 }
 
 // createMCPServer instantiates and configures the MCP server with all tools,
@@ -2829,17 +2773,10 @@ func main() {
 					"required_scope", requiredScope,
 					"method", r.Method,
 				)
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
-					`Bearer realm="Mithlond", error="insufficient_scope", scope="%s", resource_metadata="%s/.well-known/oauth-protected-resource"`,
-					requiredScope,
-					requestBaseURL(r),
-				))
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error":             "insufficient_scope",
-					"error_description": "Token does not have required scope: " + requiredScope,
-				})
+				writeBearerAuthError(w, http.StatusForbidden, "insufficient_scope",
+					"",
+					"Token does not have required scope: "+requiredScope,
+					requiredScope, requestBaseURL(r))
 				return
 			}
 			next.ServeHTTP(w, r)

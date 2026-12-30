@@ -7,7 +7,7 @@ require (
 	firebase.google.com/go/v4 v4.23.0
 	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/charmbracelet/lipgloss v1.1.1
-	github.com/ghchinoy/mcpkit v0.4.1
+	github.com/ghchinoy/mcpkit v0.5.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1
