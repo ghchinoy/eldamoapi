@@ -540,41 +540,53 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1.5. Check if user is authorized in Firestore
-	user, err := getUser(r.Context(), decodedToken.UID)
-
-	// Pre-registration logic: If user not found, check if verified email is pre-registered
-	if err != nil {
-		if verifiedEmail, ok := isVerifiedPreRegEmail(decodedToken.Claims); ok {
-			// Attempt to find by verified email with an empty UID (unactivated pre-registration)
-			query := firestoreClient.Collection("authorized_users").Where("email", "==", verifiedEmail).Where("uid", "==", "").Documents(r.Context())
-			doc, qErr := query.Next()
-			if qErr == nil {
-				// Found a pre-registered email — activate by linking their Firebase UID.
-				if _, uErr := doc.Ref.Update(r.Context(), []firestore.Update{
-					{Path: "uid", Value: decodedToken.UID},
-					{Path: "active", Value: true},
-				}); uErr == nil {
-					// Read the user directly from the existing (email-keyed) document
-					// snapshot rather than calling getUser(uid), which would look up a
-					// UID-keyed document that was never created.
-					var activated User
-					if dErr := doc.DataTo(&activated); dErr == nil {
-						activated.UID = decodedToken.UID
-						activated.Active = true
-						user, err = &activated, nil
-						log.Printf("[OAuth] Pre-registered user %q (%s) activated on first login", decodedToken.UID, activated.Email)
+	// 1.5 & 2. Run user authorization lookup (including pre-registration
+	// activation) and client metadata validation (CIMD HTTPS or DCR Firestore)
+	// concurrently since they touch independent resources.
+	var (
+		user       *User
+		userErr    error
+		clientMeta *ClientIDMetadata
+		clientErr  error
+		cbWG       sync.WaitGroup
+	)
+	cbWG.Add(2)
+	go func() {
+		defer cbWG.Done()
+		u, err := getUser(r.Context(), decodedToken.UID)
+		if err != nil {
+			if verifiedEmail, ok := isVerifiedPreRegEmail(decodedToken.Claims); ok {
+				query := firestoreClient.Collection("authorized_users").Where("email", "==", verifiedEmail).Where("uid", "==", "").Documents(r.Context())
+				doc, qErr := query.Next()
+				if qErr == nil {
+					if _, uErr := doc.Ref.Update(r.Context(), []firestore.Update{
+						{Path: "uid", Value: decodedToken.UID},
+						{Path: "active", Value: true},
+					}); uErr == nil {
+						var activated User
+						if dErr := doc.DataTo(&activated); dErr == nil {
+							activated.UID = decodedToken.UID
+							activated.Active = true
+							u, err = &activated, nil
+							log.Printf("[OAuth] Pre-registered user %q (%s) activated on first login", decodedToken.UID, activated.Email)
+						}
+					} else {
+						log.Printf("[OAuth] Failed to activate pre-registered user %q: %v", verifiedEmail, uErr)
 					}
-				} else {
-					log.Printf("[OAuth] Failed to activate pre-registered user %q: %v", verifiedEmail, uErr)
 				}
+			} else {
+				log.Printf("[OAuth] Skipping pre-registration email lookup for UID %q: missing or unverified email claim", decodedToken.UID)
 			}
-		} else {
-			log.Printf("[OAuth] Skipping pre-registration email lookup for UID %q: missing or unverified email claim", decodedToken.UID)
 		}
-	}
+		user, userErr = u, err
+	}()
+	go func() {
+		defer cbWG.Done()
+		clientMeta, clientErr = resolveClient(r.Context(), payload.ClientID)
+	}()
+	cbWG.Wait()
 
-	if err != nil || !user.Active {
+	if userErr != nil || !user.Active {
 		log.Printf("[OAuth] User %q not authorized or inactive", decodedToken.UID)
 		http.Error(w, "User not authorized", http.StatusForbidden)
 		return
@@ -583,11 +595,8 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	userEmail, _ := decodedToken.Claims["email"].(string)
 	log.Printf("[OAuth] Authenticated session for user %q (%s)", decodedToken.UID, userEmail)
 
-	// 2. Validate Client Identity and Metadata. resolveClient dispatches on the
-	// client_id shape: CIMD (client-id-as-URL) or a DCR-registered client_id.
-	clientMeta, err := resolveClient(r.Context(), payload.ClientID)
-	if err != nil {
-		log.Printf("[OAuth] Client validation failed for %s: %v", payload.ClientID, err)
+	if clientErr != nil {
+		log.Printf("[OAuth] Client validation failed for %s: %v", payload.ClientID, clientErr)
 		http.Error(w, "Client validation failed", http.StatusForbidden)
 		return
 	}
@@ -704,11 +713,50 @@ type userCacheEntry struct {
 	expiresAt    time.Time
 }
 
+// userLookupFlight deduplicates concurrent Firestore revocation lookups for
+// the same UID when a 60s userCache entry expires under burst traffic.
+type userLookupFlight struct {
+	done  chan struct{}
+	entry userCacheEntry
+	err   error
+}
+
 var (
-	userCacheMu  sync.RWMutex
-	userCache    = make(map[string]userCacheEntry)
-	userCacheTTL = 60 * time.Second
+	userCacheMu         sync.RWMutex
+	userCache           = make(map[string]userCacheEntry)
+	userLookupFlights   = make(map[string]*userLookupFlight)
+	userCacheTTL        = 60 * time.Second
+	maxUserCacheEntries = 4096
 )
+
+// putUserCacheLocked inserts entry into userCache while keeping total entries
+// bounded by maxUserCacheEntries (first sweeping expired entries, then evicting
+// the earliest-expiring entry if still at capacity). Caller must hold userCacheMu.
+func putUserCacheLocked(uid string, entry userCacheEntry, now time.Time) {
+	if _, exists := userCache[uid]; !exists && maxUserCacheEntries > 0 && len(userCache) >= maxUserCacheEntries {
+		for k, v := range userCache {
+			if now.After(v.expiresAt) {
+				delete(userCache, k)
+			}
+		}
+		if len(userCache) >= maxUserCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range userCache {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(userCache, oldestKey)
+			}
+		}
+	}
+	userCache[uid] = entry
+}
 
 // extractTokenVersion parses the 'tv' claim from MapClaims.
 // Missing or non-integer tv claim is treated as version 0 for backward compatibility.
@@ -736,18 +784,19 @@ var revocationUserLookup func(ctx context.Context, uid string) (*User, error)
 
 // validateUserRevocation checks if a user is active and whether their token version
 // has been revoked (e.g. tokenVersion in JWT < tokenVersion in Firestore).
-// It caches the user state in-memory for up to userCacheTTL (60s) to keep active
-// MCP tool execution fast and stateless, while bounding the revocation window to <=60s.
+// It caches the user state in-memory for up to userCacheTTL (60s) with per-UID
+// singleflight deduplication and a bounded cache size so expiry bursts never
+// stampede Firestore or grow memory unboundedly.
 func validateUserRevocation(ctx context.Context, uid string, tokenVersion int) (bool, string) {
 	if uid == "" {
 		return false, "Missing user identifier in token claims"
 	}
 
+	now := time.Now()
 	userCacheMu.RLock()
 	entry, found := userCache[uid]
 	userCacheMu.RUnlock()
 
-	now := time.Now()
 	if !found || now.After(entry.expiresAt) {
 		lookup := revocationUserLookup
 		if lookup == nil {
@@ -758,24 +807,58 @@ func validateUserRevocation(ctx context.Context, uid string, tokenVersion int) (
 			lookup = lookupUser
 		}
 
-		// Cache miss or expired — fetch latest from Firestore.
-		// Fail closed on any lookup error (including deleted user NotFound or
-		// transient backend errors) so revoked/deleted accounts cannot bypass checks.
-		user, err := lookup(ctx, uid)
-		if err != nil {
-			log.Printf("[Auth] Rejecting user %s: Firestore lookup failed during revocation check: %v", uid, err)
-			return false, "Unable to verify user authorization"
-		}
-
-		entry = userCacheEntry{
-			active:       user.Active,
-			tokenVersion: user.TokenVersion,
-			expiresAt:    now.Add(userCacheTTL),
-		}
-
+		// Singleflight: check cache again under write lock, or join an in-flight lookup for uid.
 		userCacheMu.Lock()
-		userCache[uid] = entry
-		userCacheMu.Unlock()
+		if cached, ok := userCache[uid]; ok && !now.After(cached.expiresAt) {
+			entry = cached
+			userCacheMu.Unlock()
+		} else if existing, inFlight := userLookupFlights[uid]; inFlight {
+			userCacheMu.Unlock()
+			select {
+			case <-existing.done:
+				if existing.err != nil {
+					return false, "Unable to verify user authorization"
+				}
+				entry = existing.entry
+			case <-ctx.Done():
+				return false, "Unable to verify user authorization"
+			}
+		} else {
+			flight := &userLookupFlight{done: make(chan struct{})}
+			userLookupFlights[uid] = flight
+			userCacheMu.Unlock()
+
+			// Detach cancellation so one aborted request cannot poison sibling waiters,
+			// while still bounding the upstream Firestore call.
+			lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			user, err := lookup(lookupCtx, uid)
+			cancel()
+
+			if err != nil {
+				log.Printf("[Auth] Rejecting user %s: Firestore lookup failed during revocation check: %v", uid, err)
+				flight.err = err
+			} else {
+				finishedAt := time.Now()
+				flight.entry = userCacheEntry{
+					active:       user.Active,
+					tokenVersion: user.TokenVersion,
+					expiresAt:    finishedAt.Add(userCacheTTL),
+				}
+			}
+
+			userCacheMu.Lock()
+			if flight.err == nil {
+				putUserCacheLocked(uid, flight.entry, time.Now())
+			}
+			delete(userLookupFlights, uid)
+			close(flight.done)
+			userCacheMu.Unlock()
+
+			if flight.err != nil {
+				return false, "Unable to verify user authorization"
+			}
+			entry = flight.entry
+		}
 	}
 
 	if !entry.active {

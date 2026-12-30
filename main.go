@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1707,22 +1708,24 @@ func getEtymologyGraphHandler(ctx context.Context, req *mcp.CallToolRequest, arg
 	if isStructuredFirstClient(req) {
 		// Keep content[0].text concise (< 1 KiB) for MCP 2026-07-28 clients;
 		// full graph nodes/edges and DOT source live in structuredContent.
-		maxPreview := min(len(graph.Nodes), 8)
-		if maxPreview > 0 {
-			msg.WriteString("\nNodes preview:\n")
-			for _, n := range graph.Nodes[:maxPreview] {
-				if n.Gloss != "" {
-					fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
-				} else {
-					fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+		if format != "dot" {
+			maxPreview := min(len(graph.Nodes), 8)
+			if maxPreview > 0 {
+				msg.WriteString("\nNodes preview:\n")
+				for _, n := range graph.Nodes[:maxPreview] {
+					if n.Gloss != "" {
+						fmt.Fprintf(&msg, "- [%s] %s (%s, %s): %s\n", n.ID, n.Word, n.Language, n.Speech, n.Gloss)
+					} else {
+						fmt.Fprintf(&msg, "- [%s] %s (%s, %s)\n", n.ID, n.Word, n.Language, n.Speech)
+					}
 				}
-			}
-			if len(graph.Nodes) > maxPreview {
-				fmt.Fprintf(&msg, "… plus %d more nodes in structuredContent.\n", len(graph.Nodes)-maxPreview)
+				if len(graph.Nodes) > maxPreview {
+					fmt.Fprintf(&msg, "… plus %d more nodes in structuredContent.\n", len(graph.Nodes)-maxPreview)
+				}
 			}
 		}
 		if dot != "" {
-			fmt.Fprintf(&msg, "Full semantic Graphviz DOT (%d bytes) provided in structuredContent.dot.", len(dot))
+			fmt.Fprintf(&msg, " Full semantic Graphviz DOT (%d bytes) provided in structuredContent.dot.", len(dot))
 		}
 	} else {
 		if format == "json" {
@@ -2641,33 +2644,66 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Run independent cold-start subsystems concurrently (Firebase/Firestore,
+	// Eldamo JSONL index build, and optional vector sidecar + Vertex embedder)
+	// to minimize Cloud Run cold-start latency before binding PORT.
+	startupStart := time.Now()
+	var (
+		initWG   sync.WaitGroup
+		indexErr error
+	)
+
 	if authBypass {
 		logger.Warn("AUTH_BYPASS=true: skipping Firebase/Firestore initialization and disabling OAuth verification")
 	} else {
-		logger.Info("initializing Firebase and Firestore clients")
-		initFirebase()
+		initWG.Add(1)
+		go func() {
+			defer initWG.Done()
+			logger.Info("initializing Firebase and Firestore clients")
+			initFirebase()
+		}()
 	}
 
-	logger.Info("initializing Eldamo in-memory index")
-	rawBytes, err := data.GetJSONL()
-	if err != nil {
-		log.Fatalf("Failed to decompress embedded dataset: %v", err)
-	}
-	lexiconIndex, err = index.NewIndex(rawBytes)
-	if err != nil {
-		log.Fatalf("Failed to initialize search index: %v", err)
+	initWG.Add(1)
+	go func() {
+		defer initWG.Done()
+		logger.Info("initializing Eldamo in-memory index")
+		rawBytes, err := data.GetJSONL()
+		if err != nil {
+			indexErr = fmt.Errorf("failed to decompress embedded dataset: %w", err)
+			return
+		}
+		idx, err := index.NewIndex(rawBytes)
+		if err != nil {
+			indexErr = fmt.Errorf("failed to initialize search index: %w", err)
+			return
+		}
+		lexiconIndex = idx
+	}()
+
+	initWG.Add(1)
+	go func() {
+		defer initWG.Done()
+		initVectorSearch()
+	}()
+
+	initWG.Wait()
+	if indexErr != nil {
+		log.Fatalf("%v", indexErr)
 	}
 	if manifest, err := data.GetManifest(); err == nil && manifest.EldamoVersion != "" {
 		logger.Info("loaded Eldamo search index",
 			"words", len(lexiconIndex.Words),
 			"eldamo_version", manifest.EldamoVersion,
 			"source_tag", manifest.SourceTag,
+			"startup_ms", time.Since(startupStart).Milliseconds(),
 		)
 	} else {
-		logger.Info("loaded Eldamo search index", "words", len(lexiconIndex.Words))
+		logger.Info("loaded Eldamo search index",
+			"words", len(lexiconIndex.Words),
+			"startup_ms", time.Since(startupStart).Milliseconds(),
+		)
 	}
-
-	initVectorSearch()
 
 	server := createMCPServer()
 

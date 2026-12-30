@@ -2152,4 +2152,22 @@ func TestBatchC_CheckPhonotactics_IPAOnly_AndCommaLanguageSchema(t *testing.T) {
 			t.Errorf("expected restondi in candidate paradigm text:\n%s", candRes.Content[0].(*mcp.TextContent).Text)
 		}
 	})
+
+	t.Run("get_etymology_graph format=dot omits full graph and stays concise for structured-first clients", func(t *testing.T) {
+		res, out, err := getEtymologyGraphHandler(t.Context(), nil, GetEtymologyGraphArgs{
+			IDs:       []string{"662130851", "1583596137"},
+			Direction: "ancestors",
+			MaxDepth:  3,
+			Format:    "dot",
+		})
+		if err != nil || out == nil || res.IsError {
+			t.Fatalf("getEtymologyGraphHandler(dot) failed: res=%+v err=%v", res, err)
+		}
+		if out.Graph != nil {
+			t.Errorf("format='dot' unexpectedly populated structuredContent.graph (%d nodes)", len(out.Graph.Nodes))
+		}
+		if !strings.Contains(out.DOT, "digraph etymology_lineage") {
+			t.Errorf("format='dot' missing DOT output: %q", out.DOT)
+		}
+	})
 }

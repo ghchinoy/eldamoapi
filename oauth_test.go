@@ -831,3 +831,83 @@ func TestHandleTokenExchange_RefreshClientBindingAndRotation(t *testing.T) {
 		t.Fatalf("rotated refresh token rt2 = %d (%s), want 200", w2.Code, w2.Body.String())
 	}
 }
+
+func TestValidateUserRevocation_SingleflightAndBoundedCache(t *testing.T) {
+	origLookup := revocationUserLookup
+	origCap := maxUserCacheEntries
+	t.Cleanup(func() {
+		revocationUserLookup = origLookup
+		maxUserCacheEntries = origCap
+		userCacheMu.Lock()
+		userCache = make(map[string]userCacheEntry)
+		userLookupFlights = make(map[string]*userLookupFlight)
+		userCacheMu.Unlock()
+	})
+
+	t.Run("coalesces concurrent cache-miss lookups for the same UID into one backend call", func(t *testing.T) {
+		userCacheMu.Lock()
+		userCache = make(map[string]userCacheEntry)
+		userLookupFlights = make(map[string]*userLookupFlight)
+		userCacheMu.Unlock()
+
+		var calls atomic.Int32
+		revocationUserLookup = func(_ context.Context, uid string) (*User, error) {
+			calls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			return &User{UID: uid, Active: true, TokenVersion: 2}, nil
+		}
+
+		const concurrency = 24
+		var wg sync.WaitGroup
+		wg.Add(concurrency)
+		start := make(chan struct{})
+		errs := make(chan string, concurrency)
+
+		for range concurrency {
+			go func() {
+				defer wg.Done()
+				<-start
+				ok, reason := validateUserRevocation(t.Context(), "burst-uid", 2)
+				if !ok {
+					errs <- reason
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		for reason := range errs {
+			t.Errorf("validateUserRevocation failed: %s", reason)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("backend lookup called %d times under %d-way burst, want exactly 1 (singleflight)", got, concurrency)
+		}
+	})
+
+	t.Run("bounds userCache to maxUserCacheEntries", func(t *testing.T) {
+		userCacheMu.Lock()
+		userCache = make(map[string]userCacheEntry)
+		userLookupFlights = make(map[string]*userLookupFlight)
+		maxUserCacheEntries = 16
+		userCacheMu.Unlock()
+
+		revocationUserLookup = func(_ context.Context, uid string) (*User, error) {
+			return &User{UID: uid, Active: true, TokenVersion: 0}, nil
+		}
+
+		for i := range 48 {
+			uid := "uid-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i/26))
+			if ok, reason := validateUserRevocation(t.Context(), uid, 0); !ok {
+				t.Fatalf("validateUserRevocation(%q) failed: %s", uid, reason)
+			}
+		}
+
+		userCacheMu.RLock()
+		n := len(userCache)
+		userCacheMu.RUnlock()
+		if n > 16 {
+			t.Errorf("len(userCache) = %d, want <= 16", n)
+		}
+	})
+}
