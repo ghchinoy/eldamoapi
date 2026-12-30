@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -2168,6 +2169,39 @@ func TestBatchC_CheckPhonotactics_IPAOnly_AndCommaLanguageSchema(t *testing.T) {
 		}
 		if !strings.Contains(out.DOT, "digraph etymology_lineage") {
 			t.Errorf("format='dot' missing DOT output: %q", out.DOT)
+		}
+	})
+
+	t.Run("runStdioMCPServer serves full MCP tool surface over non-HTTP transport", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		ct, st := mcp.NewInMemoryTransports()
+		done := make(chan error, 1)
+		go func() {
+			done <- runStdioMCPServer(ctx, st)
+		}()
+
+		client := mcp.NewClient(&mcp.Implementation{Name: "claude-desktop-test", Version: "1.0.0"}, nil)
+		cs, err := client.Connect(ctx, ct, nil)
+		if err != nil {
+			t.Fatalf("stdio client.Connect failed: %v", err)
+		}
+		tools, err := cs.ListTools(ctx, nil)
+		if err != nil || len(tools.Tools) < 10 {
+			t.Fatalf("stdio ListTools = (%d, %v), want >= 10 tools", len(tools.Tools), err)
+		}
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "enquire_lexicon",
+			Arguments: map[string]any{"query": "elen", "language": "q", "limit": 5},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("stdio CallTool(enquire_lexicon) failed: res=%+v err=%v", res, err)
+		}
+		_ = cs.Close()
+		cancel()
+		if runErr := <-done; runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Errorf("runStdioMCPServer returned unexpected error: %v", runErr)
 		}
 	})
 }

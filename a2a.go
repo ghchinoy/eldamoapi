@@ -68,50 +68,74 @@ func (ci *claimsInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallCon
 // ── GenAI client (package main, shared across skills via Deps) ────────────────
 
 var (
-	genaiOnce   sync.Once
-	genaiClient *genai.Client
-	genaiErr    error
+	genaiOnce    sync.Once
+	genaiClient  *genai.Client
+	genaiBackend string
+	genaiErr     error
 )
 
-// initGenAIClient lazily initialises the shared Vertex AI client.
-// Called when building Deps in newA2AHandler; nil is returned (and skills
-// self-disable) when GEMINI_TRANSLATE_MODEL is unset.
-func initGenAIClient() (*genai.Client, error) {
-	genaiOnce.Do(func() {
-		project := os.Getenv("GCP_PROJECT")
-		location := os.Getenv("GEMINI_LOCATION")
-		if location == "" {
-			location = "global"
-		}
-		log.Printf("[A2A] Initializing Vertex AI client (project=%s, location=%s)", project, location)
-		genaiClient, genaiErr = genai.NewClient(context.Background(), &genai.ClientConfig{
-			Project:  project,
-			Location: location,
-			Backend:  genai.BackendVertexAI,
-		})
-		if genaiErr != nil {
-			log.Printf("[A2A] Failed to create Vertex AI client: %v", genaiErr)
-		}
-	})
-	return genaiClient, genaiErr
+// resolveGenAIConfig selects the Gemini Developer API (BackendGeminiAPI) when
+// GEMINI_API_KEY is set, falling back to Google Cloud Vertex AI (BackendVertexAI)
+// otherwise. This lets self-hosters run A2A translate/neologism skills with a
+// plain GEMINI_API_KEY without provisioning GCP Vertex AI credentials.
+func resolveGenAIConfig() (*genai.ClientConfig, string) {
+	if apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); apiKey != "" {
+		return &genai.ClientConfig{
+			APIKey:  apiKey,
+			Backend: genai.BackendGeminiAPI,
+		}, geminiAPIBackendID
+	}
+	project := strings.TrimSpace(os.Getenv("GCP_PROJECT"))
+	location := strings.TrimSpace(os.Getenv("GEMINI_LOCATION"))
+	if location == "" {
+		location = "global"
+	}
+	return &genai.ClientConfig{
+		Project:  project,
+		Location: location,
+		Backend:  genai.BackendVertexAI,
+	}, vertexBackendID
 }
 
-// ── skills.LLMClient adapter for Vertex AI Gemini ──────────────────────────────
+// initGenAIClient lazily initialises the shared Gemini client (either Gemini
+// Developer API via GEMINI_API_KEY or Google Cloud Vertex AI via GCP_PROJECT).
+func initGenAIClient() (*genai.Client, string, error) {
+	genaiOnce.Do(func() {
+		cfg, backend := resolveGenAIConfig()
+		genaiBackend = backend
+		if cfg.Backend == genai.BackendGeminiAPI {
+			log.Printf("[A2A] Initializing Gemini Developer API client via GEMINI_API_KEY")
+		} else {
+			log.Printf("[A2A] Initializing Vertex AI client (project=%s, location=%s)", cfg.Project, cfg.Location)
+		}
+		genaiClient, genaiErr = genai.NewClient(context.Background(), cfg)
+		if genaiErr != nil {
+			log.Printf("[A2A] Failed to create %s client: %v", backend, genaiErr)
+		}
+	})
+	return genaiClient, genaiBackend, genaiErr
+}
+
+// ── skills.LLMClient adapter for Gemini (Vertex AI or Gemini Developer API) ──
 
 // vertexLLMClient adapts *genai.Client to skills.LLMClient so skill executors
 // have zero direct dependency on the genai SDK. Additional backends (e.g. a
-// local OpenAI-compatible client for llama.cpp / mlx_lm.server) implement the
-// same interface as thin adapters alongside this one.
+// local OpenAI-compatible client for llama.cpp / mlx_lm.server / Ollama)
+// implement the same interface as thin adapters alongside this one.
 type vertexLLMClient struct {
-	client *genai.Client
+	client    *genai.Client
+	backendID string
 }
 
 var _ skills.LLMClient = (*vertexLLMClient)(nil)
 
-// vertexBackendID tags usage records produced by this adapter (see
-// skills.Usage.Backend) so cost/quality comparisons can distinguish Vertex
-// Gemini calls from local llama.cpp/MLX inference.
-const vertexBackendID = "vertex-gemini"
+// Backend IDs tagging usage records produced by Gemini adapters (see
+// skills.Usage.Backend) so cost/quality comparisons can distinguish Vertex AI,
+// Gemini Developer API, and local llama.cpp/MLX/Ollama inference.
+const (
+	vertexBackendID    = "vertex-gemini"
+	geminiAPIBackendID = "gemini-api"
+)
 
 // supportsThinkingLevel reports whether model is a Gemini 4 / Helium-family
 // model that defaults to unconstrained reasoning unless ThinkingConfig is set.
@@ -181,8 +205,12 @@ func (v *vertexLLMClient) GenerateContentStream(ctx context.Context, model, syst
 				return
 			}
 			if resp.UsageMetadata != nil {
+				backend := v.backendID
+				if backend == "" {
+					backend = vertexBackendID
+				}
 				usage = &skills.Usage{
-					Backend:          vertexBackendID,
+					Backend:          backend,
 					Model:            model,
 					PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
 					CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
@@ -200,9 +228,11 @@ func (v *vertexLLMClient) GenerateContentStream(ctx context.Context, model, syst
 	}
 }
 
-// translateEnabled reports whether the LLM-backed skills are configured.
+// translateEnabled reports whether a Gemini LLM backend is configured (either
+// Vertex AI via GEMINI_TRANSLATE_MODEL or Gemini Developer API via GEMINI_API_KEY).
 func translateEnabled() bool {
-	return os.Getenv("GEMINI_TRANSLATE_MODEL") != ""
+	return strings.TrimSpace(os.Getenv("GEMINI_TRANSLATE_MODEL")) != "" ||
+		strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != ""
 }
 
 // translateModelName returns the configured Gemini model name.
@@ -231,16 +261,16 @@ func buildDeps() *skills.Deps {
 	switch {
 	case localLLMEnabled():
 		d.ModelName = localLLMModelName()
-		d.LLM = newLocalLLMClient(localLLMBaseURL(), localLLMRuntime(), localLLMMaxTokens())
-		log.Printf("[A2A] Using local OpenAI-compatible LLM backend (base_url=%s, runtime=%s, model=%s, max_tokens=%d)",
-			localLLMBaseURL(), localLLMRuntime(), d.ModelName, localLLMMaxTokens())
+		d.LLM = newLocalLLMClient(localLLMBaseURL(), localLLMRuntime(), localLLMMaxTokens()).withAPIKey(localLLMAPIKey())
+		log.Printf("[A2A] Using local OpenAI-compatible LLM backend (base_url=%s, runtime=%s, model=%s, max_tokens=%d, auth=%v)",
+			localLLMBaseURL(), localLLMRuntime(), d.ModelName, localLLMMaxTokens(), localLLMAPIKey() != "")
 	case translateEnabled():
 		d.ModelName = translateModelName()
-		client, err := initGenAIClient()
+		client, backend, err := initGenAIClient()
 		if err != nil {
-			log.Printf("[A2A] Vertex AI client unavailable; LLM skills disabled: %v", err)
+			log.Printf("[A2A] Gemini client (%s) unavailable; LLM skills disabled: %v", backend, err)
 		} else {
-			d.LLM = &vertexLLMClient{client: client}
+			d.LLM = &vertexLLMClient{client: client, backendID: backend}
 		}
 	}
 	return d
@@ -265,7 +295,50 @@ type eldamoAgentExecutor struct {
 
 var _ a2asrv.AgentExecutor = (*eldamoAgentExecutor)(nil)
 
+// extractExplicitSkillID inspects incoming A2A message metadata for an explicit
+// skill selector ("skill_id", "skillId", or "skill") so clients such as a2acli
+// or Agent Workbench can target skills directly without rigid text prefixes.
+func extractExplicitSkillID(msg *a2a.Message) string {
+	if msg == nil || len(msg.Metadata) == 0 {
+		return ""
+	}
+	for _, key := range []string{"skill_id", "skillId", "skill"} {
+		if raw, ok := msg.Metadata[key].(string); ok {
+			if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
 func (e *eldamoAgentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	switch extractExplicitSkillID(execCtx.Message) {
+	case "neologism":
+		if !e.deps.LLMEnabled() {
+			return scopeRejection("")
+		}
+		if !hasScope(execCtx.User, "skill:neologism") {
+			return scopeRejection("skill:neologism")
+		}
+		return skills.RunNeologism(ctx, execCtx, e.deps)
+	case "translate":
+		if !e.deps.LLMEnabled() {
+			return scopeRejection("")
+		}
+		if !hasScope(execCtx.User, "skill:translate") {
+			return scopeRejection("skill:translate")
+		}
+		return skills.RunTranslate(ctx, execCtx, e.deps)
+	case "name-generate", "name":
+		if !hasScope(execCtx.User, "skill:name-generate") {
+			return scopeRejection("skill:name-generate")
+		}
+		return skills.RunNameGenerate(ctx, execCtx, e.deps)
+	case "echo":
+		return runEcho(ctx, execCtx)
+	}
+
 	if skills.IsNeologismRequest(execCtx.Message) {
 		if !e.deps.LLMEnabled() {
 			return scopeRejection("")

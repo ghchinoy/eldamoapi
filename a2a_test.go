@@ -402,15 +402,92 @@ func TestExecutorScopeRejection(t *testing.T) {
 func TestTranslateEnabled(t *testing.T) {
 	t.Run("false when env unset", func(t *testing.T) {
 		t.Setenv("GEMINI_TRANSLATE_MODEL", "")
+		t.Setenv("GEMINI_API_KEY", "")
 		if translateEnabled() {
-			t.Errorf("translateEnabled with GEMINI_TRANSLATE_MODEL=%q = true, want false", "")
+			t.Errorf("translateEnabled with both envs unset = true, want false")
 		}
 	})
-	t.Run("true when env set", func(t *testing.T) {
+	t.Run("true when GEMINI_TRANSLATE_MODEL set", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "")
 		const model = "gemini-test-model"
 		t.Setenv("GEMINI_TRANSLATE_MODEL", model)
 		if !translateEnabled() {
 			t.Errorf("translateEnabled with GEMINI_TRANSLATE_MODEL=%q = false, want true", model)
+		}
+	})
+	t.Run("true when GEMINI_API_KEY set and selects Gemini Developer API backend", func(t *testing.T) {
+		t.Setenv("GEMINI_TRANSLATE_MODEL", "")
+		t.Setenv("GEMINI_API_KEY", "test-api-key")
+		if !translateEnabled() {
+			t.Error("translateEnabled with GEMINI_API_KEY set = false, want true")
+		}
+		cfg, backend := resolveGenAIConfig()
+		if cfg.Backend != genai.BackendGeminiAPI || cfg.APIKey != "test-api-key" || backend != geminiAPIBackendID {
+			t.Errorf("resolveGenAIConfig() = (%+v, %q), want BackendGeminiAPI / %q", cfg, backend, geminiAPIBackendID)
+		}
+	})
+}
+
+func TestExplicitSkillSelectorMetadata(t *testing.T) {
+	t.Run("extractExplicitSkillID reads skill_id, skillId, and skill metadata keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			meta map[string]any
+			want string
+		}{
+			{map[string]any{"skill_id": "translate"}, "translate"},
+			{map[string]any{"skillId": "Neologism"}, "neologism"},
+			{map[string]any{"skill": "name-generate"}, "name-generate"},
+			{map[string]any{}, ""},
+		} {
+			m := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))
+			m.Metadata = tc.meta
+			if got := extractExplicitSkillID(m); got != tc.want {
+				t.Errorf("extractExplicitSkillID(%v) = %q, want %q", tc.meta, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("executor honors explicit skill_id metadata without rigid text prefix", func(t *testing.T) {
+		exec := &eldamoAgentExecutor{deps: &skills.Deps{}}
+		// Natural prompt with no "name" keyword, routed via metadata skill_id="name-generate"
+		// and rejected cleanly when scope is missing (proving it routed to name-generate, not echo!).
+		msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("starlight silver"))
+		msg.Metadata = map[string]any{"skill_id": "name-generate"}
+		execCtx := &a2asrv.ExecutorContext{
+			Message: msg,
+			User:    a2asrv.NewAuthenticatedUser("alice", map[string]any{"scopes": []string{"agent:invoke"}}),
+		}
+		var gotText string
+		for ev, err := range exec.Execute(t.Context(), execCtx) {
+			if err != nil {
+				t.Fatalf("Execute returned error: %v", err)
+			}
+			if m, ok := ev.(*a2a.Message); ok && len(m.Parts) > 0 {
+				gotText = m.Parts[0].Text()
+			}
+		}
+		if !strings.Contains(gotText, "skill:name-generate") {
+			t.Errorf("expected explicit skill_id='name-generate' routing (scope rejection), got %q", gotText)
+		}
+
+		// Explicit skill_id="echo" bypasses keyword prefix matching even on "name star quenya".
+		echoMsg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("name star quenya"))
+		echoMsg.Metadata = map[string]any{"skill_id": "echo"}
+		echoCtx := &a2asrv.ExecutorContext{
+			Message: echoMsg,
+			User:    a2asrv.NewAuthenticatedUser("alice", map[string]any{"scopes": []string{"agent:invoke"}}),
+		}
+		var echoText string
+		for ev, err := range exec.Execute(t.Context(), echoCtx) {
+			if err != nil {
+				t.Fatalf("Execute(echo) returned error: %v", err)
+			}
+			if m, ok := ev.(*a2a.Message); ok && len(m.Parts) > 0 {
+				echoText = m.Parts[0].Text()
+			}
+		}
+		if !strings.Contains(echoText, "Echo from Eldamo:") {
+			t.Errorf("expected explicit skill_id='echo' reply, got %q", echoText)
 		}
 	})
 }

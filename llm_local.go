@@ -43,10 +43,32 @@ func localLLMEnabled() bool {
 	return os.Getenv("LOCAL_LLM_BASE_URL") != ""
 }
 
-// localLLMBaseURL returns the configured base URL (e.g. "http://localhost:8080"),
-// with no path suffix — "/v1/chat/completions" is appended per-request.
+// localLLMBaseURL returns the configured base URL (e.g. "http://localhost:8080"
+// or "http://localhost:11434/v1"), trimmed of trailing slashes.
 func localLLMBaseURL() string {
-	return strings.TrimRight(os.Getenv("LOCAL_LLM_BASE_URL"), "/")
+	return strings.TrimRight(strings.TrimSpace(os.Getenv("LOCAL_LLM_BASE_URL")), "/")
+}
+
+// localLLMAPIKey returns an optional Bearer token for authenticated
+// OpenAI-compatible endpoints (e.g. Ollama proxy, LM Studio, LiteLLM, vLLM).
+func localLLMAPIKey() string {
+	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
+}
+
+// openAIChatCompletionsURL normalizes operator-supplied base URLs so both bare
+// origins ("http://localhost:8080") and standard OpenAI "/v1" base URLs
+// ("http://localhost:11434/v1", "http://localhost:1234/v1/") resolve cleanly
+// to ".../v1/chat/completions" without duplicating "/v1".
+func openAIChatCompletionsURL(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	switch {
+	case strings.HasSuffix(trimmed, "/chat/completions"):
+		return trimmed
+	case strings.HasSuffix(trimmed, "/v1"):
+		return trimmed + "/chat/completions"
+	default:
+		return trimmed + "/v1/chat/completions"
+	}
 }
 
 // localLLMModelName returns the model identifier to send in each request.
@@ -194,9 +216,10 @@ type openAIChatStreamChunk struct {
 // ── localLLMClient ───────────────────────────────────────────────────────────
 
 // localLLMClient adapts an OpenAI-compatible /v1/chat/completions streaming
-// endpoint (llama-server or mlx_lm.server) to skills.LLMClient.
+// endpoint (llama-server, mlx_lm.server, Ollama, LM Studio) to skills.LLMClient.
 type localLLMClient struct {
 	baseURL    string
+	apiKey     string
 	runtime    string
 	maxTokens  int
 	httpClient *http.Client
@@ -205,17 +228,23 @@ type localLLMClient struct {
 var _ skills.LLMClient = (*localLLMClient)(nil)
 
 // newLocalLLMClient constructs a localLLMClient targeting baseURL (e.g.
-// "http://localhost:8080"), tagging usage records with runtime (e.g.
-// "llama.cpp" or "mlx"), and capping generations at maxTokens (see
-// localLLMDefaultMaxTokens for why this needs to be generous for
-// reasoning-enabled local models).
+// "http://localhost:8080" or "http://localhost:11434/v1"), tagging usage
+// records with runtime (e.g. "llama.cpp", "mlx", or "ollama"), and capping
+// generations at maxTokens.
 func newLocalLLMClient(baseURL, runtime string, maxTokens int) *localLLMClient {
 	return &localLLMClient{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		runtime:    runtime,
 		maxTokens:  maxTokens,
 		httpClient: localLLMHTTPClient(),
 	}
+}
+
+// withAPIKey configures an optional Bearer token for authenticated
+// OpenAI-compatible endpoints.
+func (l *localLLMClient) withAPIKey(apiKey string) *localLLMClient {
+	l.apiKey = strings.TrimSpace(apiKey)
+	return l
 }
 
 func (l *localLLMClient) GenerateContentStream(ctx context.Context, model, systemInstruction, prompt string) iter.Seq2[skills.GenChunk, error] {
@@ -236,7 +265,7 @@ func (l *localLLMClient) GenerateContentStream(ctx context.Context, model, syste
 			return
 		}
 
-		url := l.baseURL + "/v1/chat/completions"
+		url := openAIChatCompletionsURL(l.baseURL)
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			yield(skills.GenChunk{}, fmt.Errorf("local LLM (%s): build request: %w", l.runtime, err))
@@ -244,6 +273,9 @@ func (l *localLLMClient) GenerateContentStream(ctx context.Context, model, syste
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
+		if l.apiKey != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+l.apiKey)
+		}
 
 		resp, err := l.httpClient.Do(httpReq)
 		if err != nil {

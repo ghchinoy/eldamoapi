@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -2620,11 +2621,67 @@ func eldamoCompletionHandler(_ context.Context, req *mcp.CompleteRequest) (*mcp.
 	return empty, nil
 }
 
+// runStdioMCPServer runs the Eldamo MCP server over a local stdio (or custom
+// mcp.Transport) channel with local bypass claims attached and all logs routed
+// strictly to stderr so stdout carries pure JSON-RPC frames.
+func runStdioMCPServer(ctx context.Context, t mcp.Transport) error {
+	server := createMCPServer()
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			return next(context.WithValue(ctx, claimsKey, bypassClaims), method, req)
+		}
+	})
+	return server.Run(ctx, t)
+}
+
 func main() {
 	showVersion := flag.Bool("version", false, "Print server version and exit")
+	stdioMode := flag.Bool("stdio", false, "Run MCP server over stdin/stdout (stdio) transport for local desktop clients (Claude Desktop, Cursor, VS Code, Claude Code)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("eldamo-mcp-server %s\n", agentCardVersion)
+		return
+	}
+
+	if *stdioMode {
+		// Stdio transport owns stdout exclusively for JSON-RPC frames; keep
+		// every diagnostic log strictly on stderr.
+		log.SetOutput(os.Stderr)
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+		var (
+			wg       sync.WaitGroup
+			indexErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			rawBytes, err := data.GetJSONL()
+			if err != nil {
+				indexErr = fmt.Errorf("failed to decompress embedded dataset: %w", err)
+				return
+			}
+			idx, err := index.NewIndex(rawBytes)
+			if err != nil {
+				indexErr = fmt.Errorf("failed to initialize search index: %w", err)
+				return
+			}
+			lexiconIndex = idx
+		}()
+		go func() {
+			defer wg.Done()
+			initVectorSearch()
+		}()
+		wg.Wait()
+		if indexErr != nil {
+			log.Fatalf("%v", indexErr)
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runStdioMCPServer(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+			log.Fatalf("stdio MCP server exited with error: %v", err)
+		}
 		return
 	}
 

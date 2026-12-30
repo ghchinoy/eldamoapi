@@ -166,4 +166,47 @@ func TestLocalLLMConfigHelpers(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("normalizes /v1 base URLs and sends Bearer auth header", func(t *testing.T) {
+		for _, tc := range []struct {
+			base string
+			want string
+		}{
+			{"http://localhost:8080", "http://localhost:8080/v1/chat/completions"},
+			{"http://localhost:11434/v1", "http://localhost:11434/v1/chat/completions"},
+			{"http://localhost:1234/v1/", "http://localhost:1234/v1/chat/completions"},
+			{"http://localhost:8080/v1/chat/completions", "http://localhost:8080/v1/chat/completions"},
+		} {
+			if got := openAIChatCompletionsURL(tc.base); got != tc.want {
+				t.Errorf("openAIChatCompletionsURL(%q) = %q, want %q", tc.base, got, tc.want)
+			}
+		}
+
+		var gotPath, gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		client := newLocalLLMClient(srv.URL+"/v1", "ollama", 256).withAPIKey("sk-local-secret")
+		var sb strings.Builder
+		for chunk, err := range client.GenerateContentStream(context.Background(), "gemma4", "sys", "hi") {
+			if err != nil {
+				t.Fatalf("GenerateContentStream(/v1 + Bearer) err: %v", err)
+			}
+			sb.WriteString(chunk.Text)
+		}
+		if gotPath != "/v1/chat/completions" {
+			t.Errorf("request path = %q, want /v1/chat/completions (must not duplicate /v1)", gotPath)
+		}
+		if gotAuth != "Bearer sk-local-secret" {
+			t.Errorf("Authorization header = %q, want 'Bearer sk-local-secret'", gotAuth)
+		}
+		if sb.String() != "ok" {
+			t.Errorf("streamed content = %q, want 'ok'", sb.String())
+		}
+	})
 }

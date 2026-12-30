@@ -182,15 +182,59 @@ For users who do not wish to clone the repository or compile from source, you ca
 curl -sL https://raw.githubusercontent.com/ghchinoy/eldamoapi/main/scripts/install.sh | bash
 ```
 
-The `eldamoapi` binary is an HTTP server (it speaks Streamable HTTP/SSE, not stdio). Start it locally in auth-bypass mode:
+The `eldamoapi` binary supports **both** local `--stdio` mode (for desktop MCP hosts like Claude Desktop, Claude Code, Cursor, and VS Code) and Streamable HTTP/SSE mode (for OpenCode, Agent Workbench, and multi-user deployments).
+
+### Local Desktop Clients (`--stdio` mode — no port or GCP credentials needed)
+
+#### A. Claude Desktop (`claude_desktop_config.json`)
+```json
+{
+  "mcpServers": {
+    "eldamo": {
+      "command": "eldamoapi",
+      "args": ["--stdio"]
+    }
+  }
+}
+```
+
+#### B. Claude Code (CLI)
+```bash
+claude mcp add eldamo -- eldamoapi --stdio
+```
+
+#### C. Cursor (`.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "eldamo": {
+      "command": "eldamoapi",
+      "args": ["--stdio"]
+    }
+  }
+}
+```
+
+#### D. VS Code (`.vscode/mcp.json`)
+```json
+{
+  "servers": {
+    "eldamo": {
+      "type": "stdio",
+      "command": "eldamoapi",
+      "args": ["--stdio"]
+    }
+  }
+}
+```
+
+### Local HTTP Mode (OpenCode / Workbench / Dev Server)
+Start the HTTP server locally in auth-bypass mode:
 ```bash
 AUTH_BYPASS=true eldamoapi
 ```
 
-Once running on `http://127.0.0.1:8080`, configure your desktop agent to connect over HTTP/SSE:
-
-### A. Configure for opencode
-Add this to your global `~/.config/opencode/opencode.json` or local workspace `opencode.json`:
+Once running on `http://127.0.0.1:8080`, add to `~/.config/opencode/opencode.json` or workspace `opencode.json`:
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
@@ -202,19 +246,6 @@ Add this to your global `~/.config/opencode/opencode.json` or local workspace `o
       "type": "remote",
       "url": "http://127.0.0.1:8080/mcp",
       "enabled": true
-    }
-  }
-}
-```
-
-### B. Configure for Claude Desktop
-Add this to your `claude_desktop_config.json` file:
-```json
-{
-  "mcpServers": {
-    "eldamo-local": {
-      "type": "remote",
-      "url": "http://127.0.0.1:8080/mcp"
     }
   }
 }
